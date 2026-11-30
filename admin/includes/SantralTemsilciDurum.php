@@ -53,9 +53,10 @@ final class SantralTemsilciDurum
                 'kuyruk_beklet' => (bool)$r[$p . 'KuyrukBeklet'],
                 'azami_dk' => $int($r[$p . 'AzamiSureDk']), 'gunluk_dk' => $int($r[$p . 'GunlukLimitDk']),
                 'onay_departman' => $int($r[$p . 'OnaylayanDepartman_ID']),
-                // Otomatik mola: bu kadar dk hareketsizlikte / ekran kilitlenince Hazır'dan bu duruma geç
-                'hareketsiz_dk' => $int($r[$p . 'HareketsizDk'] ?? null),
-                'ekran_kilidinde' => (bool)($r[$p . 'EkranKilidinde'] ?? false),
+                // Otomatik geçiş kuralı (bu durumdayken): X dk hareketsizlikte → HareketsizHedef, ekran kilidinde → KilitHedef
+                'hareketsiz_dk'     => $int($r[$p . 'HareketsizDk'] ?? null),
+                'hareketsiz_hedef'  => $int($r[$p . 'HareketsizHedef_ID'] ?? null),
+                'kilit_hedef'       => $int($r[$p . 'KilitHedef_ID'] ?? null),
             ];
             $this->tanimOnbellek[$s['kod']] = $s;
         }
@@ -131,6 +132,8 @@ final class SantralTemsilciDurum
             $durum['gecmis_id']  = (int)$acik['gecmis_id'];
             $durum['degistiren'] = $acik['degistiren'] ?: null;
             $durum['aciklama']   = $acik['degistiren'] ? $acik['aciklama'] : null;
+            // Otomatik geçişle gelinen durum mu (bilgisayar başına dönünce önceki duruma dönülür)
+            $durum['otomatik']   = self::otomatikAciklamaMi($acik['aciklama']);
         }
         return [
             'durum' => $durum,
@@ -149,46 +152,84 @@ final class SantralTemsilciDurum
 
     // ─── Otomatik mola (bilgisayar başında değil) ──────────────────────────
 
-    /** Otomatik mola ayarı: hareketsizlik dk / ekran kilidi olan ilk elle seçilen durum; yoksa null (özellik kapalı) */
-    public function otomatikAyar(): ?array
+    /** Otomatik geçişle açılmış satır mı ("Otomatik: ..." — dönüş satırı "Otomatik: geri ..." hariç) */
+    public static function otomatikAciklamaMi(?string $aciklama): bool
     {
-        foreach ($this->tanimlar() as $t) {
-            if ($t['sistem'] || $t['kod'] === 'hazir') continue;
-            if ($t['hareketsiz_dk'] || $t['ekran_kilidinde']) {
-                return ['kod' => $t['kod'], 'ad' => $t['ad'], 'dk' => $t['hareketsiz_dk'], 'kilit' => $t['ekran_kilidinde']];
-            }
-        }
-        return null;
+        $a = (string)$aciklama;
+        return str_starts_with($a, 'Otomatik:') && !str_starts_with($a, 'Otomatik: geri');
+    }
+
+    /** Kaynak olabilir mi: Hazır ve elle seçilen durumlar (Çalıyor, Çağrıda, Dispo, Cevapsız, Çevrimdışı olamaz) */
+    public static function otomatikKaynakMi(array $t): bool
+    {
+        return $t['kod'] === 'hazir' || !$t['sistem'];
     }
 
     /**
-     * Telefon penceresi temsilcinin hareketsiz / ekranı kilitli olduğunu bildirdi: Hazır'daysa otomatik mola
-     * durumuna geçirilir. Sistem geçişidir, takım lideri onayı aranmaz (ACD'de de bekletilir).
+     * Otomatik geçiş kuralları, kaynak durum koduna göre:
+     *   kod => {dk, hedef: {kod, ad}|null, kilit: {kod, ad}|null}
+     * Kural tanımlı durum yoksa boş dizi (özellik kapalı; yeni kolonlar yokken de).
      */
-    public function otomatikMola(int $kid, string $sebep): array
+    public function otomatikKurallar(): array
     {
-        $ayar = $this->otomatikAyar();
-        $simdiki = $this->anlik($kid)['durum'];
-        if (!$ayar || !$simdiki || $simdiki['kod'] !== 'hazir') return $this->anlik($kid); // yalnız Hazır'dan
-        if ($sebep === 'kilit' && !$ayar['kilit']) return $this->anlik($kid);
-        if ($sebep !== 'kilit' && !$ayar['dk']) return $this->anlik($kid);
-        $aciklama = $sebep === 'kilit' ? 'Otomatik: ekran kilitlendi' : 'Otomatik: ' . $ayar['dk'] . ' dk hareketsiz';
-        return $this->gec($kid, $ayar['kod'], $kid, $aciklama);
+        $idye = [];
+        foreach ($this->tanimlar() as $t) $idye[$t['id']] = $t;
+        $hedef = fn(?int $id) => ($id && isset($idye[$id]) && !$idye[$id]['sistem']) ? ['kod' => $idye[$id]['kod'], 'ad' => $idye[$id]['ad']] : null;
+        $kurallar = [];
+        foreach ($this->tanimlar() as $t) {
+            if (!self::otomatikKaynakMi($t)) continue;
+            $h = $t['hareketsiz_dk'] ? $hedef($t['hareketsiz_hedef']) : null;
+            $k = $hedef($t['kilit_hedef']);
+            if ($h && $h['kod'] === $t['kod']) $h = null;
+            if ($k && $k['kod'] === $t['kod']) $k = null;
+            if ($h || $k) $kurallar[$t['kod']] = ['dk' => $h ? $t['hareketsiz_dk'] : null, 'hedef' => $h, 'kilit' => $k];
+        }
+        return $kurallar;
     }
 
-    /** Temsilci döndü: durum otomatik moladaysa (açıklama "Otomatik:") Hazır'a; elle seçilen / liderin molasına dokunulmaz */
+    /**
+     * Telefon penceresi temsilcinin hareketsiz / ekranı kilitli olduğunu bildirdi: bulunduğu durumun kuralına göre
+     * hedef duruma geçirilir. Sistem geçişidir, takım lideri onayı aranmaz (ACD'de de bekletilir).
+     * $kaynak: pencerenin gördüğü durum; o arada durum değiştiyse (ör. çağrı geldi) hiçbir şey yapılmaz.
+     */
+    public function otomatikMola(int $kid, string $sebep, string $kaynak = ''): array
+    {
+        $simdiki = $this->anlik($kid)['durum'];
+        if (!$simdiki || ($kaynak !== '' && $simdiki['kod'] !== $kaynak)) return $this->anlik($kid);
+        $kural = $this->otomatikKurallar()[$simdiki['kod']] ?? null;
+        $hedef = $kural ? ($sebep === 'kilit' ? $kural['kilit'] : $kural['hedef']) : null;
+        if (!$hedef) return $this->anlik($kid);
+        $aciklama = 'Otomatik: ' . ($sebep === 'kilit' ? 'ekran kilitlendi' : $kural['dk'] . ' dk hareketsiz') . ' (' . $simdiki['ad'] . ')';
+        return $this->gec($kid, $hedef['kod'], $kid, $aciklama);
+    }
+
+    /**
+     * Temsilci döndü: durum otomatik geçişle açıldıysa, otomatik zincirden ÖNCEKİ duruma dönülür
+     * (Ofis işi → 15 dk → Mola → döndü → Ofis işi). Önceki durum sistem durumuysa Hazır. Elle seçilen /
+     * liderin verdiği molaya dokunulmaz.
+     */
     public function otomatikDonus(int $kid): array
     {
-        $r = $this->db->fetchOne("
-            SELECT SantralTemsilciDurumGecmisi_Aciklama AS aciklama FROM dbo.SantralTemsilciDurumGecmisi
-            WHERE SantralTemsilciDurumGecmisi_Kullanici_id = ? AND SantralTemsilciDurumGecmisi_Bitis IS NULL
+        $satirlar = $this->db->fetchAll("
+            SELECT TOP 20 SantralTemsilciDurumGecmisi_Durum_ID AS durum_id, SantralTemsilciDurumGecmisi_Aciklama AS aciklama,
+                   SantralTemsilciDurumGecmisi_Bitis AS bitis
+            FROM dbo.SantralTemsilciDurumGecmisi
+            WHERE SantralTemsilciDurumGecmisi_Kullanici_id = ?
+            ORDER BY SantralTemsilciDurumGecmisi_id DESC
         ", [$kid]);
-        if ($r && str_starts_with((string)$r['aciklama'], 'Otomatik:') && !str_starts_with((string)$r['aciklama'], 'Otomatik: geri')) {
-            $o = $this->gec($kid, 'hazir', $kid, 'Otomatik: geri döndü');
-            $o['dondu'] = true;
-            return $o;
+        if (!$satirlar || $satirlar[0]['bitis'] !== null || !self::otomatikAciklamaMi($satirlar[0]['aciklama'])) {
+            return $this->anlik($kid) + ['dondu' => false];
         }
-        return $this->anlik($kid) + ['dondu' => false];
+        $donus = 'hazir';
+        foreach (array_slice($satirlar, 1) as $s) {
+            if (self::otomatikAciklamaMi($s['aciklama'])) continue; // zincirin önceki halkası
+            $t = $this->tanimId((int)$s['durum_id']);
+            if ($t && self::otomatikKaynakMi($t)) $donus = $t['kod'];
+            break;
+        }
+        $o = $this->gec($kid, $donus, $kid, 'Otomatik: geri döndü');
+        $o['dondu'] = true;
+        return $o;
     }
 
     // ─── Takım liderinin temsilci durumunu değiştirmesi ─────────────────────

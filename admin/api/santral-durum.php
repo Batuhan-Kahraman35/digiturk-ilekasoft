@@ -54,7 +54,7 @@ try {
         case 'anlik':
             santralDurumCevap(200, ['success' => true]
                 + $servis->anlik($kid)
-                + ['secilebilir' => $servis->secilebilirler($kid), 'otomatik' => $servis->otomatikAyar()]);
+                + ['secilebilir' => $servis->secilebilirler($kid), 'otomatik' => $servis->otomatikKurallar()]);
 
         case 'gec':
             $kod = (string)($_POST['kod'] ?? '');
@@ -84,11 +84,11 @@ try {
 
         case 'nabiz':
             $servis->nabiz($kid);
-            santralDurumCevap(200, ['success' => true] + $servis->anlik($kid) + ['otomatik' => $servis->otomatikAyar()]);
+            santralDurumCevap(200, ['success' => true] + $servis->anlik($kid) + ['otomatik' => $servis->otomatikKurallar()]);
 
         // Otomatik mola: telefon penceresi hareketsizlik / ekran kilidi bildirir (yalnız Hazır'dan, sunucu doğrular)
         case 'otomatik_mola':
-            santralDurumCevap(200, ['success' => true] + $servis->otomatikMola($kid, (string)($_POST['sebep'] ?? '')));
+            santralDurumCevap(200, ['success' => true] + $servis->otomatikMola($kid, (string)($_POST['sebep'] ?? ''), (string)($_POST['kaynak'] ?? '')));
 
         // Temsilci döndü: otomatik moladaysa Hazır'a (elle seçilen molaya dokunulmaz)
         case 'otomatik_donus':

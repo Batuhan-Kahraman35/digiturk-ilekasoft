@@ -80,13 +80,16 @@ $birimler = !empty($permissions['is_admin'])
     : [];
 $departmanlar = $db->fetchAll("SELECT departman_id AS id, departman_adi AS ad FROM dbo.Kullanici_Departmanlar WHERE departman_durum = 1 ORDER BY departman_adi");
 $tanimlarTum  = $db->fetchAll("
-    SELECT SantralTemsilciDurumlari_id AS id, SantralTemsilciDurumlari_Ad AS ad
+    SELECT SantralTemsilciDurumlari_id AS id, SantralTemsilciDurumlari_Ad AS ad, SantralTemsilciDurumlari_SistemDurumu AS sistem,
+           SantralTemsilciDurumlari_Kod AS kod, Durum AS aktif
     FROM dbo.SantralTemsilciDurumlari ORDER BY SantralTemsilciDurumlari_Sira
 ");
 $RENKLER = ['success' => 'Yeşil', 'primary' => 'Mavi', 'info' => 'Açık mavi', 'warning' => 'Sarı',
             'danger' => 'Kırmızı', 'secondary' => 'Gri', 'dark' => 'Siyah'];
-// Otomatik mola kolonları (HareketsizDk / EkranKilidinde) eklendi mi; eklenmediyse alanlar gizlenir
-$otoKolon = (bool)($db->fetchOne("SELECT COL_LENGTH('dbo.SantralTemsilciDurumlari', 'SantralTemsilciDurumlari_HareketsizDk') AS v")['v'] ?? null);
+// Otomatik geçiş kural kolonları (kaynak durum üzerinde: HareketsizDk + HareketsizHedef_ID, KilitHedef_ID) eklendi mi
+$otoKolon = (bool)($db->fetchOne("SELECT COL_LENGTH('dbo.SantralTemsilciDurumlari', 'SantralTemsilciDurumlari_HareketsizHedef_ID') AS v")['v'] ?? null);
+// Otomatik geçişin hedefi olabilecek durumlar: elle seçilen, aktif (sistem durumları olamaz)
+$otoHedefler = array_values(array_filter($tanimlarTum, fn($t) => (int)$t['sistem'] === 0 && (int)$t['aktif'] === 1));
 
 // ─── AJAX ───────────────────────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -341,7 +344,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                            d.SantralTemsilciDurumlari_KuyrukBeklet AS kuyruk_beklet,
                            d.SantralTemsilciDurumlari_AzamiSureDk AS azami_dk, d.SantralTemsilciDurumlari_GunlukLimitDk AS gunluk_dk,
                            dp.departman_adi AS onay_departman, d.SantralTemsilciDurumlari_Sira AS sira, d.Durum AS aktif,
-                           " . ($otoKolon ? "d.SantralTemsilciDurumlari_HareketsizDk AS hareketsiz_dk, d.SantralTemsilciDurumlari_EkranKilidinde AS ekran_kilidinde," : "NULL AS hareketsiz_dk, 0 AS ekran_kilidinde,") . "
+                           " . ($otoKolon
+                               ? "d.SantralTemsilciDurumlari_HareketsizDk AS hareketsiz_dk,
+                                  (SELECT h.SantralTemsilciDurumlari_Ad FROM dbo.SantralTemsilciDurumlari h WHERE h.SantralTemsilciDurumlari_id = d.SantralTemsilciDurumlari_HareketsizHedef_ID) AS hareketsiz_hedef,
+                                  (SELECT h.SantralTemsilciDurumlari_Ad FROM dbo.SantralTemsilciDurumlari h WHERE h.SantralTemsilciDurumlari_id = d.SantralTemsilciDurumlari_KilitHedef_ID) AS kilit_hedef,"
+                               : "NULL AS hareketsiz_dk, NULL AS hareketsiz_hedef, NULL AS kilit_hedef,") . "
                            (SELECT COUNT(*) FROM dbo.SantralTemsilciDurumGecmisi g WHERE g.SantralTemsilciDurumGecmisi_Durum_ID = d.SantralTemsilciDurumlari_id) AS kullanim
                     FROM dbo.SantralTemsilciDurumlari d
                     LEFT JOIN dbo.Kullanici_Departmanlar dp ON dp.departman_id = d.SantralTemsilciDurumlari_OnaylayanDepartman_ID
@@ -402,15 +409,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'SantralTemsilciDurumlari_Sira'                  => (int)($_POST['sira'] ?? 0),
                     'Durum'                                          => $korunan ? 1 : (!empty($_POST['aktif']) ? 1 : 0),
                 ];
-                // Otomatik mola (yalnız elle seçilen, çağrı almayan durum; ayar yalnız bir durumda olur)
-                $otoAcik = false;
+                // Otomatik geçiş kuralı (bu durumdayken): X dk hareketsizlik → hedef, ekran kilidi → hedef.
+                // Kaynak: Hazır ya da elle seçilen durum; hedef: elle seçilen aktif durum, kendisi olamaz.
                 if ($otoKolon) {
-                    $otoUygun = !$korunan && !$cagriAlir;
-                    $hDk = $otoUygun ? $sayi('hareketsiz_dk') : null;
-                    $kilit = $otoUygun && !empty($_POST['ekran_kilidinde']) ? 1 : 0;
-                    $veri['SantralTemsilciDurumlari_HareketsizDk']   = $hDk;
-                    $veri['SantralTemsilciDurumlari_EkranKilidinde'] = $kilit;
-                    $otoAcik = $hDk !== null || $kilit;
+                    $otoKaynak = $kod === 'hazir' || !$sistem;
+                    $hedefIdler = array_map(fn($t) => (int)$t['id'], $otoHedefler);
+                    $hedefAl = function (string $alan) use ($hedefIdler, $id) {
+                        $v = (int)($_POST[$alan] ?? 0);
+                        if (!$v) return null;
+                        if (!in_array($v, $hedefIdler, true)) throw new InvalidArgumentException('Otomatik geçiş hedefi elle seçilen, aktif bir durum olmalı.');
+                        if ($v === $id) throw new InvalidArgumentException('Bir durum otomatik olarak kendisine geçemez.');
+                        return $v;
+                    };
+                    $hDk    = $otoKaynak ? $sayi('hareketsiz_dk') : null;
+                    $hHedef = $otoKaynak ? $hedefAl('hareketsiz_hedef') : null;
+                    $kHedef = $otoKaynak ? $hedefAl('kilit_hedef') : null;
+                    if (($hDk === null) !== ($hHedef === null)) {
+                        throw new InvalidArgumentException('Hareketsizlik kuralı için hem süre (dk) hem geçilecek durum seçilmeli.');
+                    }
+                    $veri['SantralTemsilciDurumlari_HareketsizDk']       = $hDk !== null ? min(240, $hDk) : null;
+                    $veri['SantralTemsilciDurumlari_HareketsizHedef_ID'] = $hHedef;
+                    $veri['SantralTemsilciDurumlari_KilitHedef_ID']      = $kHedef;
                 }
                 if ($id > 0) {
                     $set = []; $p = [];
@@ -420,12 +439,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else {
                     $id = (int)$db->insert('dbo.SantralTemsilciDurumlari', $veri + ['OlusturanKullanici' => $kid]);
                 }
-                if ($otoAcik) { // başka durumlardaki otomatik mola ayarı kaldırılır
-                    $db->execute("UPDATE dbo.SantralTemsilciDurumlari SET SantralTemsilciDurumlari_HareketsizDk = NULL, SantralTemsilciDurumlari_EkranKilidinde = 0,
-                                  GuncelleyenKullanici = ?, GuncellemeTarihi = GETDATE()
-                                  WHERE SantralTemsilciDurumlari_id <> ? AND (SantralTemsilciDurumlari_HareketsizDk IS NOT NULL OR SantralTemsilciDurumlari_EkranKilidinde = 1)", [$kid, $id]);
-                }
-                echo json_encode(['success' => true, 'message' => 'Durum kaydedildi.' . ($otoAcik ? ' Otomatik mola bu duruma ayarlandı.' : '')], JSON_UNESCAPED_UNICODE);
+                echo json_encode(['success' => true, 'message' => 'Durum kaydedildi.'], JSON_UNESCAPED_UNICODE);
                 exit;
 
             case 'tanim_sil':
@@ -735,18 +749,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_aktif" name="aktif" value="1" checked><label class="form-check-label" for="t_aktif">Aktif</label></div>
                         </div>
                         <?php if ($otoKolon): ?>
-                        <!-- Otomatik mola: yalnız elle seçilen, çağrı almayan durumda; yalnız bir durumda olur -->
+                        <!-- Otomatik geçiş kuralı: temsilci BU durumdayken bilgisayar başında değilse (Hazır ve elle seçilen durumlarda) -->
                         <div class="col-12" id="t_otoAlan">
                             <div class="border rounded p-2 bg-body-tertiary">
-                                <div class="small fw-semibold mb-1"><i class="bi bi-robot"></i> Otomatik mola — temsilci bilgisayar başında değilse Hazır'dan bu duruma geçilir, dönünce Hazır'a</div>
+                                <div class="small fw-semibold mb-2"><i class="bi bi-robot"></i> Otomatik geçiş — temsilci bu durumdayken bilgisayar başında değilse</div>
                                 <div class="row g-2 align-items-end">
-                                    <div class="col-md-5"><label class="form-label small mb-0" for="t_hareketsiz">Hareketsizlikte geç (dk)</label>
-                                        <input type="number" min="1" max="120" class="form-control form-control-sm" id="t_hareketsiz" name="hareketsiz_dk" placeholder="Kapalı"></div>
-                                    <div class="col-md-7">
-                                        <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_kilit" name="ekran_kilidinde" value="1"><label class="form-check-label" for="t_kilit">Ekran kilitlenince hemen geç</label></div>
-                                    </div>
+                                    <div class="col-md-3"><label class="form-label small mb-0" for="t_hareketsiz">Hareketsiz kalırsa (dk)</label>
+                                        <input type="number" min="1" max="240" class="form-control form-control-sm" id="t_hareketsiz" name="hareketsiz_dk" placeholder="Kapalı"></div>
+                                    <div class="col-md-4"><label class="form-label small mb-0" for="t_hareketsizHedef">→ Geçeceği durum</label>
+                                        <select class="form-select form-select-sm" id="t_hareketsizHedef" name="hareketsiz_hedef">
+                                            <option value="">— Kapalı —</option>
+                                            <?php foreach ($otoHedefler as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['ad']) ?></option><?php endforeach; ?>
+                                        </select></div>
+                                    <div class="col-md-5"><label class="form-label small mb-0" for="t_kilitHedef"><i class="bi bi-lock"></i> Ekran kilitlenirse hemen →</label>
+                                        <select class="form-select form-select-sm" id="t_kilitHedef" name="kilit_hedef">
+                                            <option value="">— Kapalı —</option>
+                                            <?php foreach ($otoHedefler as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['ad']) ?></option><?php endforeach; ?>
+                                        </select></div>
                                 </div>
-                                <div class="small text-muted mt-1">Doldurulursa diğer durumlardaki otomatik mola ayarı kaldırılır. Bilgisayar geneli algılama için temsilci "Telefonu Başlat"ta tarayıcı iznini vermelidir; yoksa yalnız panel sekmelerindeki hareket izlenir.</div>
+                                <div class="small text-muted mt-1">
+                                    Görüşme / Dispo sırasında geçilmez. Geçilen durumun da kuralı varsa zincirlenir (Hazır → 5 dk → Mola - Kişisel → 30 dk → Mola - Yemek).
+                                    Bilgisayar başına dönülünce otomatik geçişten önceki duruma dönülür. Bilgisayar geneli algılama için temsilci "Telefonu Başlat"ta
+                                    tarayıcı iznini vermelidir; yoksa yalnız panel sekmelerindeki hareket izlenir.
+                                </div>
                             </div>
                         </div>
                         <?php endif; ?>
@@ -967,8 +992,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const satirlar = r.data.map(d => [
                 d.sira,
                 rozet(d.ad, d.renk, d.ikon) + (d.korunan ? ' <i class="bi bi-lock text-muted" title="Sistem durumu"></i>' : '')
-                + (d.hareketsiz_dk || d.ekran_kilidinde == 1
-                    ? ` <span class="badge text-bg-light border" title="Otomatik mola: bilgisayar başında değilse Hazır'dan bu duruma geçilir"><i class="bi bi-robot"></i> ${d.hareketsiz_dk ? d.hareketsiz_dk + ' dk' : ''}${d.hareketsiz_dk && d.ekran_kilidinde == 1 ? ' / ' : ''}${d.ekran_kilidinde == 1 ? 'kilit' : ''}</span>` : ''),
+                + (d.hareketsiz_dk && d.hareketsiz_hedef
+                    ? ` <span class="badge text-bg-light border" title="Bu durumdayken ${d.hareketsiz_dk} dk hareketsiz kalırsa"><i class="bi bi-robot"></i> ${d.hareketsiz_dk} dk → ${esc(d.hareketsiz_hedef)}</span>` : '')
+                + (d.kilit_hedef
+                    ? ` <span class="badge text-bg-light border" title="Bu durumdayken ekran kilitlenirse"><i class="bi bi-lock"></i> → ${esc(d.kilit_hedef)}</span>` : ''),
                 `<code>${esc(d.kod)}</code>`,
                 d.cagri_alir == 1 ? '<i class="bi bi-check-lg text-success"></i>' : '',
                 d.kuyruk_beklet == 1 ? '<i class="bi bi-check-lg text-success"></i>' : '',
@@ -1005,15 +1032,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         otoAlanUI();
     }
     /** Otomatik mola yalnız elle seçilen, çağrı almayan durumda ayarlanabilir */
+    /** Otomatik geçiş kuralı kaynak olarak yalnız Hazır ve elle seçilen durumlarda tanımlanır */
     function otoAlanUI() {
-        const uygun = !$('#t_kod').prop('readonly') && !$('#t_cagri').prop('checked');
-        $('#t_otoAlan').toggleClass('d-none', !uygun);
+        const sistem = $('#t_kod').prop('readonly') && $('#t_kod').val() !== 'hazir';
+        $('#t_otoAlan').toggleClass('d-none', sistem);
+        // Kendisini hedef olarak seçemez
+        const id = String($('#t_id').val() || '');
+        $('#t_hareketsizHedef option, #t_kilitHedef option').each(function () { $(this).prop('disabled', !!id && this.value === id); });
     }
     function tanimAc(id) {
         $('#tanimForm')[0].reset();
         $('#t_id').val(id || '');
         $('#t_onay').val('').trigger('change');
         $('#t_renk').val('warning').trigger('change');
+        $('#t_hareketsizHedef, #t_kilitHedef').val('').trigger('change');
         korunanUI(false);
         $('#tanimModalBaslik').text(id ? 'Durumu düzenle' : 'Yeni durum');
         if (!id) { $('#t_aktif').prop('checked', true); $('#t_beklet').prop({ checked: true, disabled: false }); onizle(); tanimModal.show(); return; }
@@ -1032,7 +1064,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#t_beklet').prop({ checked: d.SantralTemsilciDurumlari_KuyrukBeklet == 1, disabled: d.SantralTemsilciDurumlari_CagriAlir == 1 });
             $('#t_aktif').prop('checked', d.Durum == 1);
             $('#t_hareketsiz').val(d.SantralTemsilciDurumlari_HareketsizDk || '');
-            $('#t_kilit').prop('checked', d.SantralTemsilciDurumlari_EkranKilidinde == 1);
+            $('#t_hareketsizHedef').val(d.SantralTemsilciDurumlari_HareketsizHedef_ID || '').trigger('change');
+            $('#t_kilitHedef').val(d.SantralTemsilciDurumlari_KilitHedef_ID || '').trigger('change');
             korunanUI(!!r.data.korunan);
             onizle();
             tanimModal.show();
@@ -1052,7 +1085,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $(document).ready(function () {
         tanimModal = new bootstrap.Modal(document.getElementById('tanimModal'));
         // Modal select'leri: custom.js'in otomatik init'i dropdownParent veremez → destroy + yeniden kur
-        ['#t_renk', '#t_onay'].forEach(function (sec) {
+        ['#t_renk', '#t_onay', '#t_hareketsizHedef', '#t_kilitHedef'].forEach(function (sec) {
+            if (!$(sec).length) return;
             if ($(sec).hasClass('select2-hidden-accessible')) $(sec).select2('destroy');
             $(sec).select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#tanimModal') });
         });

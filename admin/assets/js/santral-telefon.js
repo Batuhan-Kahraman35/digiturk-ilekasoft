@@ -472,7 +472,7 @@
         }
         if ('talep' in d) temsilci.talep = d.talep;
         if (d.secilebilir) temsilci.secilebilir = d.secilebilir;
-        if ('otomatik' in d) { otomatik = d.otomatik; idleBaslat(); }
+        if ('otomatik' in d) { otomatik = d.otomatik || {}; idleBaslat(); }
         liderDegisimKontrol();
         talepKontrol();
         kutular();
@@ -537,30 +537,33 @@
             if (bekleyenSonuc) temsilciGec('dispo', bekleyenSonuc.basvuru ? 'Başvuru #' + bekleyenSonuc.basvuru.id : 'Numara: ' + bekleyenSonuc.numara);
             else if (!k || k === 'cevrimdisi' || CAGRI_DURUMLARI.indexOf(k) >= 0) bosaCik();
             // Otomatik moladayken pencere yenilendiyse temsilci bilgisayar başında demektir: Hazır'a (elle seçilen molaya dokunulmaz)
-            else if (k !== 'hazir') durumApi({ action: 'otomatik_donus' }).then(function (o) { temsilciGuncelle(o); if (o.dondu) hosgeldin(); }).catch(function () {});
+            else if (d.durum && d.durum.otomatik) durumApi({ action: 'otomatik_donus' }).then(function (o) { temsilciGuncelle(o); if (o.dondu) hosgeldin(o.durum ? o.durum.ad : 'Hazır'); }).catch(function () {});
         }).catch(function (e) { log('Durum alınamadı: ' + e.message); });
     }
 
-    // ─── Bilgisayar başında mı? (otomatik mola) ──────────────────────────────
+    // ─── Bilgisayar başında mı? (otomatik geçiş) ─────────────────────────────
     // Tercih: Chrome/Edge Idle Detection (bilgisayarın tamamında fare/klavye + ekran kilidi; "Telefonu Başlat"ta bir kez izin).
+    //   Eşik 1 dk (API'nin en küçüğü) tutulur, asıl süre kurala göre burada sayılır.
     // Yedek: bu pencere + panel sekmelerindeki hareket (header {tip:'aktivite'} gönderir).
-    // Ayar Durum Tanımları'ndan gelir (otomatik = {kod, ad, dk, kilit}); yalnız Hazır'dan geçilir, dönüşte Hazır'a.
+    // Kurallar Durum Tanımları'ndan, bulunulan duruma göre: otomatik[kod] = {dk, hedef:{kod,ad}, kilit:{kod,ad}}.
+    // Zincirlenir (Hazır → 5 dk → Mola → 30 dk → Yemek); sayaç bulunulan duruma geçildiği andan başlar.
+    // Dönüşte sunucu otomatik zincirden önceki duruma döndürür (elle seçilen / liderin molasına dokunmaz).
 
-    var otomatik = null, sonAktivite = Date.now(), uzakta = false, sonMolaIstek = 0;
-    var idleDedektor = null, idleIptal = null, idleEsikDk = null, idleKullanici = 'active', idleEkran = 'unlocked';
+    var otomatik = {}, sonAktivite = Date.now(), sonMolaIstek = 0, sonDonusIstek = 0;
+    var idleDedektor = null, idleIptal = null, idleKullanici = 'active', idleEkran = 'unlocked', idleBaslangic = null;
 
     function aktiviteVar() {
         sonAktivite = Date.now();
-        if (uzakta && !idleDedektor) masaKontrol();
+        if (!idleDedektor && temsilci && temsilci.durum && temsilci.durum.otomatik) masaKontrol();
     }
     ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart'].forEach(function (ev) {
         document.addEventListener(ev, aktiviteVar, { passive: true });
     });
 
+    function kuralVar() { return otomatik && Object.keys(otomatik).length > 0; }
+
     function idleBaslat() {
-        if (!('IdleDetector' in window) || !otomatik || !(otomatik.dk || otomatik.kilit)) return;
-        var esikDk = Math.max(1, otomatik.dk || 5);
-        if (idleDedektor && idleEsikDk === esikDk) return;
+        if (!('IdleDetector' in window) || idleDedektor || !kuralVar()) return;
         navigator.permissions.query({ name: 'idle-detection' }).then(function (p) {
             if (p.state !== 'granted') {
                 if (!idleBaslat.uyarildi) { idleBaslat.uyarildi = true; log('Bilgisayar geneli hareketsizlik izni yok; yalnız panel hareketleri izleniyor'); }
@@ -571,52 +574,68 @@
             var d = new IdleDetector();
             d.addEventListener('change', function () {
                 idleKullanici = d.userState; idleEkran = d.screenState;
-                if (d.userState === 'active') sonAktivite = Date.now();
+                if (d.userState === 'idle') idleBaslangic = Date.now() - 60000; // eşik 1 dk: hareketsizlik 1 dk önce başladı
+                else { idleBaslangic = null; sonAktivite = Date.now(); }
                 masaKontrol();
             });
-            return d.start({ threshold: esikDk * 60000, signal: idleIptal.signal }).then(function () {
-                idleDedektor = d; idleEsikDk = esikDk;
-                log('Hareketsizlik algılama açık (' + esikDk + ' dk' + (otomatik.kilit ? ', ekran kilidi' : '') + ')');
+            return d.start({ threshold: 60000, signal: idleIptal.signal }).then(function () {
+                idleDedektor = d;
+                log('Hareketsizlik algılama açık (bilgisayar geneli + ekran kilidi)');
             });
         }).catch(function (e) { log('Hareketsizlik algılama başlatılamadı: ' + e.message); });
     }
 
-    /** Temsilci bilgisayar başında mı (oturum bekçisi de kullanır) */
+    /** Hareketsizliğin başladığı an (yoksa null) */
+    function hareketsizBaslangic() {
+        if (idleDedektor) return idleKullanici === 'idle' ? idleBaslangic : null;
+        return Date.now() - sonAktivite >= 60000 ? sonAktivite : null;
+    }
+
+    /** Temsilci bilgisayar başında mı (oturum bekçisi de kullanır): kilit yok ve son 5 dk'da hareket var */
     function masadaMi() {
         if (idleDedektor) return idleKullanici === 'active' && idleEkran === 'unlocked';
-        var dk = otomatik && otomatik.dk ? otomatik.dk : 5;
-        return Date.now() - sonAktivite < dk * 60000;
+        return Date.now() - sonAktivite < 5 * 60000;
     }
 
     function masaKontrol() {
-        if (oturumYok || !otomatik || !temsilci || !temsilci.durum) return;
+        if (oturumYok || !temsilci || !temsilci.durum || oturum || bekleyenSonuc) return;
+        var d = temsilci.durum;
         var kilitli = !!idleDedektor && idleEkran === 'locked';
-        var hareketsiz = idleDedektor ? idleKullanici === 'idle'
-                                      : (!!otomatik.dk && Date.now() - sonAktivite >= otomatik.dk * 60000);
-        var simdiUzakta = (kilitli && otomatik.kilit) || (hareketsiz && !!otomatik.dk);
-        if (simdiUzakta) {
-            uzakta = true;
-            // Görüşme / Dispo bittikten sonra da hâlâ uzaktaysa geçilir (30 sn'de bir dener; sunucu yalnız Hazır'dan geçirir)
-            if (temsilci.durum.kod === 'hazir' && !oturum && !bekleyenSonuc && Date.now() - sonMolaIstek > 30000) {
-                sonMolaIstek = Date.now();
-                durumApi({ action: 'otomatik_mola', sebep: kilitli ? 'kilit' : 'hareketsiz' }).then(function (d) {
-                    temsilciGuncelle(d);
-                    if (d.durum && d.durum.kod !== 'hazir') log('Bilgisayar başında değilsiniz → ' + d.durum.ad);
-                }).catch(function (e) { log('Otomatik mola: ' + e.message); });
-            }
-        } else if (uzakta) {
-            uzakta = false;
-            durumApi({ action: 'otomatik_donus' }).then(function (d) {
-                temsilciGuncelle(d);
-                if (d.dondu) hosgeldin();
+        var hBas = hareketsizBaslangic();
+
+        // Döndü: otomatik geçişle gelinen durumdan önceki duruma
+        if (d.otomatik && !kilitli && hBas === null) {
+            if (Date.now() - sonDonusIstek < 10000) return;
+            sonDonusIstek = Date.now();
+            durumApi({ action: 'otomatik_donus' }).then(function (o) {
+                temsilciGuncelle(o);
+                if (o.dondu) hosgeldin(o.durum ? o.durum.ad : 'Hazır');
             }).catch(function (e) { log('Otomatik dönüş: ' + e.message); });
+            return;
         }
+
+        // Uzakta: bulunulan durumun kuralı
+        var kural = otomatik[d.kod];
+        if (!kural || Date.now() - sonMolaIstek < 30000) return;
+        var sebep = null;
+        if (kilitli && kural.kilit) sebep = 'kilit';
+        else if (hBas !== null && kural.dk && kural.hedef) {
+            // Süre, hem hareketsizliğin hem de bu duruma geçişin üzerinden sayılır (zincirde her halka kendi süresini bekler)
+            var bas = Math.max(hBas, temsilciBas);
+            if (Date.now() - bas >= kural.dk * 60000) sebep = 'hareketsiz';
+        }
+        if (!sebep) return;
+        sonMolaIstek = Date.now();
+        durumApi({ action: 'otomatik_mola', sebep: sebep, kaynak: d.kod }).then(function (o) {
+            temsilciGuncelle(o);
+            if (o.durum && o.durum.kod !== d.kod) log('Bilgisayar başında değilsiniz (' + (sebep === 'kilit' ? 'ekran kilitli' : kural.dk + ' dk hareketsiz') + ') → ' + o.durum.ad);
+        }).catch(function (e) { log('Otomatik geçiş: ' + e.message); });
     }
 
-    function hosgeldin() {
-        $('liderUyariMetin').textContent = 'Tekrar hoş geldiniz, Hazır durumuna döndünüz.';
+    function hosgeldin(ad) {
+        $('liderUyariMetin').textContent = 'Tekrar hoş geldiniz, "' + ad + '" durumuna döndünüz.';
         $('liderUyari').classList.remove('d-none');
-        log('Bilgisayar başına dönüldü → Hazır');
+        log('Bilgisayar başına dönüldü → ' + ad);
     }
 
     // ─── Oturum bekçisi ──────────────────────────────────────────────────────

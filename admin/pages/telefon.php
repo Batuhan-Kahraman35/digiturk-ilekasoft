@@ -168,7 +168,7 @@ $impersonate = Auth::isImpersonating();
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="/admin/assets/js/vendor/jssip.min.js?v=3.10.1"></script>
-<script src="/admin/assets/js/santral-telefon.js?v=9"></script>
+<script src="/admin/assets/js/santral-telefon.js?v=10"></script>
 <?php endif; ?>
 </body>
 </html>
