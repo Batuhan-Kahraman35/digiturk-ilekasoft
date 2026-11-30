@@ -18,6 +18,7 @@
  */
 
 require_once __DIR__ . '/SantralDahiliServisi.php';
+require_once __DIR__ . '/SantralSesServisi.php';
 
 final class SantralGelenGrupServisi
 {
@@ -35,11 +36,45 @@ final class SantralGelenGrupServisi
     private Database $db;
     private SantralDahiliServisi $dahili;
     private ?PDO $pdo = null;
+    private SantralSesServisi $ses;
+    /** @var array<string, string[]> santral tablo → kolonlar (4. aşama kolonları yokken eski davranış) */
+    private array $kolonlar = [];
 
     public function __construct(?Database $db = null)
     {
         $this->db = $db ?? Database::getInstance();
         $this->dahili = new SantralDahiliServisi($this->db);
+        $this->ses = new SantralSesServisi($this->db);
+    }
+
+    private function kolonVar(string $tablo, string $kolon): bool
+    {
+        if (!isset($this->kolonlar[$tablo])) {
+            try {
+                $this->kolonlar[$tablo] = $this->pdo()->query("SHOW COLUMNS FROM `$tablo`")->fetchAll(PDO::FETCH_COLUMN);
+            } catch (Throwable $e) {
+                $this->kolonlar[$tablo] = [];
+            }
+        }
+        return in_array($kolon, $this->kolonlar[$tablo], true);
+    }
+
+    /** Grubun santralde kullanılacak ses ayarları (yalnız santralde hazır olan sesler) */
+    private function sesAyarlari(array $g): array
+    {
+        $id = fn(string $k) => isset($g[$k]) && $g[$k] !== null ? (int)$g[$k] : null;
+        $karsilama = $id('SantralGelenGruplari_KarsilamaSes_ID');
+        $bekleme   = $id('SantralGelenGruplari_BeklemeSes_ID');
+        $periyodik = $id('SantralGelenGruplari_PeriyodikSes_ID');
+        $kimseYok  = $id('SantralGelenGruplari_KimseYokSes_ID');
+        $hazir = fn(?int $s) => $s && $this->ses->hazirMi($s);
+        return [
+            'karsilama' => $hazir($karsilama) ? SantralSesServisi::anonsYolu($karsilama) : null,
+            'moh'       => $hazir($bekleme) ? SantralSesServisi::mohSinifi($bekleme) : (($g['SantralGelenGruplari_BeklemeMuzigi'] ?? '') ?: 'default'),
+            'periyodik' => $hazir($periyodik) ? SantralSesServisi::anonsYolu($periyodik) : null,
+            'periyodik_sn' => $hazir($periyodik) ? max(15, min(600, (int)($g['SantralGelenGruplari_PeriyodikSn'] ?? 0) ?: 30)) : 0,
+            'kimse_yok' => $hazir($kimseYok) ? SantralSesServisi::anonsYolu($kimseYok) : null,
+        ];
     }
 
     public static function kuyrukAdi(int $grupId): string
@@ -121,6 +156,7 @@ final class SantralGelenGrupServisi
         if (!$g) return ['success' => false, 'message' => 'Grup bulunamadı.', 'uye' => 0];
         $ad = self::kuyrukAdi($grupId);
         $uyeler = (int)$g['Durum'] === 1 ? $this->uyeler($grupId) : [];
+        $ses = $this->sesAyarlari($g);
 
         try {
             $pdo = $this->pdo();
@@ -129,18 +165,18 @@ final class SantralGelenGrupServisi
                 $pdo->prepare("DELETE FROM queue_members WHERE queue_name = ?")->execute([$ad]);
                 $pdo->prepare("DELETE FROM queues WHERE name = ?")->execute([$ad]);
             } else {
-                $pdo->prepare("
-                    INSERT INTO queues (name, strategy, timeout, retry, wrapuptime, maxlen, joinempty, leavewhenempty,
-                                        ringinuse, announce_holdtime, musiconhold, setinterfacevar, setqueuevar)
-                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'no', 'no', ?, 'yes', 'yes')
-                    ON DUPLICATE KEY UPDATE strategy = VALUES(strategy), timeout = VALUES(timeout), retry = VALUES(retry),
-                        wrapuptime = VALUES(wrapuptime), joinempty = VALUES(joinempty), leavewhenempty = VALUES(leavewhenempty),
-                        ringinuse = 'no', musiconhold = VALUES(musiconhold), setinterfacevar = 'yes', setqueuevar = 'yes'
-                ")->execute([
-                    $ad, $g['SantralGelenGruplari_Strateji'], (int)$g['SantralGelenGruplari_CalmaSn'],
-                    (int)$g['SantralGelenGruplari_TekrarSn'], (int)$g['SantralGelenGruplari_ToparlanmaSn'],
-                    self::BOS_KOSUL, self::BOS_KOSUL, $g['SantralGelenGruplari_BeklemeMuzigi'] ?: 'default',
-                ]);
+                $kolon = ['name', 'strategy', 'timeout', 'retry', 'wrapuptime', 'maxlen', 'joinempty', 'leavewhenempty',
+                          'ringinuse', 'announce_holdtime', 'musiconhold', 'setinterfacevar', 'setqueuevar'];
+                $deger = [$ad, $g['SantralGelenGruplari_Strateji'], (int)$g['SantralGelenGruplari_CalmaSn'],
+                          (int)$g['SantralGelenGruplari_TekrarSn'], (int)$g['SantralGelenGruplari_ToparlanmaSn'], 0,
+                          self::BOS_KOSUL, self::BOS_KOSUL, 'no', 'no', $ses['moh'], 'yes', 'yes'];
+                if ($this->kolonVar('queues', 'periodic_announce')) {
+                    $kolon[] = 'periodic_announce';           $deger[] = $ses['periyodik'];
+                    $kolon[] = 'periodic_announce_frequency'; $deger[] = $ses['periyodik_sn'];
+                }
+                $guncelle = implode(', ', array_map(fn($k) => "$k = VALUES($k)", array_slice($kolon, 1)));
+                $pdo->prepare("INSERT INTO queues (" . implode(', ', $kolon) . ") VALUES (" . implode(',', array_fill(0, count($kolon), '?')) . ")
+                               ON DUPLICATE KEY UPDATE $guncelle")->execute($deger);
 
                 $arayuzler = [];
                 $ekle = $pdo->prepare("
@@ -164,7 +200,7 @@ final class SantralGelenGrupServisi
                 }
             }
             $pdo->commit();
-            $hat = $this->hatEsle($grupId, (int)$g['Durum'] === 1, (int)$g['SantralGelenGruplari_MaksBeklemeSn']);
+            $hat = $this->hatEsle($grupId, (int)$g['Durum'] === 1, (int)$g['SantralGelenGruplari_MaksBeklemeSn'], $ses);
             $this->durumYaz($grupId, $hat['hata'], $islemYapan);
             $mesaj = (int)$g['Durum'] === 1 ? count($uyeler) . ' üye, ' . $hat['n'] . ' hat santrale yazıldı.' : 'Pasif grup santralden kaldırıldı.';
             if ($hat['hata']) $mesaj .= ' ' . $hat['hata'];
@@ -180,9 +216,10 @@ final class SantralGelenGrupServisi
 
     /**
      * Grubun hatlarını santral gelen_yonlendirme tablosuna yazar (kuyruk yazımından ayrı: hata kuyruğu bozmaz).
-     * @return array{n:int, hata:?string}
+     * Test numarası (8XX) da aynı tabloya yazılır: test çağrısı gerçek hatla aynı akıştan geçer.
+     * @return array{n:int, hata:?string}  n = gerçek hat sayısı
      */
-    private function hatEsle(int $grupId, bool $aktif, int $maksBekleme): array
+    private function hatEsle(int $grupId, bool $aktif, int $maksBekleme, array $ses = []): array
     {
         $ad = self::kuyrukAdi($grupId);
         $didler = [];
@@ -196,23 +233,30 @@ final class SantralGelenGrupServisi
                 if ($d = self::did($r['no'])) $didler[$d] = true;
             }
         }
-        $didler = array_keys($didler);
+        $hatSayisi = count($didler);
+        if ($aktif && ($t = self::testNo($grupId))) $didler[$t] = true;
+        $didler = array_map('strval', array_keys($didler));
         try {
             $pdo = $this->pdo();
             $pdo->beginTransaction();
             if ($didler) {
                 $yer = implode(',', array_fill(0, count($didler), '?'));
                 $pdo->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk = ? AND did NOT IN ($yer)")->execute(array_merge([$ad], $didler));
-                $yaz = $pdo->prepare("
-                    INSERT INTO gelen_yonlendirme (did, kuyruk, maks_bekleme) VALUES (?, ?, ?)
-                    ON DUPLICATE KEY UPDATE kuyruk = VALUES(kuyruk), maks_bekleme = VALUES(maks_bekleme)
-                ");
-                foreach ($didler as $d) $yaz->execute([$d, $ad, max(10, $maksBekleme)]);
+                $kolon = ['did', 'kuyruk', 'maks_bekleme', 'kimse_yok_anons'];
+                if ($this->kolonVar('gelen_yonlendirme', 'karsilama_anons')) $kolon[] = 'karsilama_anons';
+                $guncelle = implode(', ', array_map(fn($k) => "$k = VALUES($k)", array_slice($kolon, 1)));
+                $yaz = $pdo->prepare("INSERT INTO gelen_yonlendirme (" . implode(', ', $kolon) . ") VALUES (" . implode(',', array_fill(0, count($kolon), '?')) . ")
+                                      ON DUPLICATE KEY UPDATE $guncelle");
+                foreach ($didler as $d) {
+                    $v = [$d, $ad, max(10, $maksBekleme), $ses['kimse_yok'] ?? null];
+                    if (count($kolon) === 5) $v[] = $ses['karsilama'] ?? null;
+                    $yaz->execute($v);
+                }
             } else {
                 $pdo->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk = ?")->execute([$ad]);
             }
             $pdo->commit();
-            return ['n' => count($didler), 'hata' => null];
+            return ['n' => $hatSayisi, 'hata' => null];
         } catch (Throwable $e) {
             if ($this->pdo && $this->pdo->inTransaction()) $this->pdo->rollBack();
             $hata = mb_substr('Hat eşlemesi yazılamadı: ' . $e->getMessage(), 0, 500);
@@ -280,6 +324,69 @@ final class SantralGelenGrupServisi
         } catch (Throwable $e) {
             error_log("[SantralGelenGrup] duraklat kid={$kid}: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Canlı kuyruk özeti (santral queue_log, bugün): grup kuyruğu => bekleyen, en uzun bekleme, görüşmede,
+     * müsait üye, bugün gelen / cevaplanan / kaçan, ortalama bekleme. queue_log yoksa null.
+     */
+    public function canli(): ?array
+    {
+        try {
+            $st = $this->pdo()->prepare("
+                SELECT time, callid, queuename, event, data1, data3 FROM queue_log
+                WHERE time >= ? AND queuename LIKE 'grup-%' ORDER BY time, id
+            ");
+            $st->execute([date('Y-m-d 00:00:00')]);
+            $olaylar = $st->fetchAll(PDO::FETCH_ASSOC);
+            $uyeler = $this->pdo()->query("
+                SELECT queue_name, SUM(paused = 0) AS acik, COUNT(*) AS toplam FROM queue_members
+                WHERE queue_name LIKE 'grup-%' GROUP BY queue_name
+            ")->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            return null;
+        }
+        $bitis = ['CONNECT', 'ABANDON', 'EXITWITHTIMEOUT', 'EXITEMPTY', 'EXITWITHKEY'];
+        $kacan = ['ABANDON', 'EXITWITHTIMEOUT', 'EXITEMPTY', 'EXITWITHKEY'];
+        $q = [];
+        $bos = fn() => ['bekleyen' => 0, 'en_uzun_sn' => 0, 'gorusmede' => 0, 'musait' => 0, 'uye' => 0,
+                        'gelen' => 0, 'cevaplanan' => 0, 'kacan' => 0, 'ort_bekleme_sn' => 0, '_bekleme' => [], '_cagri' => []];
+        foreach ($olaylar as $o) {
+            $k = $o['queuename'];
+            $q[$k] ??= $bos();
+            $c = &$q[$k]['_cagri'][$o['callid']];
+            $c ??= ['giris' => null, 'durum' => null];
+            switch ($o['event']) {
+                case 'ENTERQUEUE': $q[$k]['gelen']++; $c['giris'] = strtotime($o['time']); $c['durum'] = 'bekliyor'; break;
+                case 'CONNECT':    $q[$k]['cevaplanan']++; $q[$k]['_bekleme'][] = (int)$o['data1']; $c['durum'] = 'gorusmede'; break;
+                case 'COMPLETECALLER': case 'COMPLETEAGENT': case 'TRANSFER': case 'BLINDTRANSFER': case 'ATTENDEDTRANSFER':
+                    $c['durum'] = 'bitti'; break;
+                default:
+                    if (in_array($o['event'], $kacan, true)) { $q[$k]['kacan']++; $c['durum'] = 'bitti'; }
+            }
+            unset($c);
+        }
+        $simdi = time();
+        foreach ($q as &$s) {
+            foreach ($s['_cagri'] as $c) {
+                // gün içinde kapanış olayı yazılmamış çok eski kayıt: 2 saatten eskiyse sayılmaz
+                if ($c['durum'] === 'bekliyor' && $c['giris'] && $simdi - $c['giris'] < 7200) {
+                    $s['bekleyen']++; $s['en_uzun_sn'] = max($s['en_uzun_sn'], $simdi - $c['giris']);
+                } elseif ($c['durum'] === 'gorusmede' && $c['giris'] && $simdi - $c['giris'] < 14400) {
+                    $s['gorusmede']++;
+                }
+            }
+            $s['ort_bekleme_sn'] = $s['_bekleme'] ? (int)round(array_sum($s['_bekleme']) / count($s['_bekleme'])) : 0;
+            unset($s['_bekleme'], $s['_cagri']);
+        }
+        unset($s);
+        foreach ($uyeler as $u) {
+            $q[$u['queue_name']] ??= $bos();
+            unset($q[$u['queue_name']]['_bekleme'], $q[$u['queue_name']]['_cagri']);
+            $q[$u['queue_name']]['musait'] = (int)$u['acik'];
+            $q[$u['queue_name']]['uye'] = (int)$u['toplam'];
+        }
+        return $q;
     }
 
     /** Santraldeki kuyruk üyeliklerinin anlık durumu: interface => paused (sayfadaki üye listesi için) */
