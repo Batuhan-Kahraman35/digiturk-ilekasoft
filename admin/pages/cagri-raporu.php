@@ -12,6 +12,7 @@ require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/SantralAramaSonuc.php';
 require_once __DIR__ . '/../includes/SantralKayit.php';
+require_once __DIR__ . '/../includes/SantralGelenGrupServisi.php';
 requireAuth();
 
 $user = Auth::user();
@@ -35,6 +36,8 @@ $siteTitle    = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım P
 $kid       = (int)$user['kullanici_id'];
 $departman = (int)($user['departman_id'] ?? 0);
 $benimBirim = (int)($db->fetchOne("SELECT kullanici_birim_id FROM Kullanicilar WHERE kullanici_id = ?", [$kid])['kullanici_birim_id'] ?? 0);
+// Kuyruk raporu grup geneli veridir: yalnız admin ve birim görüşü olan (takım lideri) görür
+$kuyrukGorur = !empty($permissions['is_admin']) || !empty($permissions['can_view_birim']);
 
 /** Görüş kapsamı (c = SantralCagrilari) */
 function cagriKapsam(array $permissions, int $kid, int $birim): array
@@ -220,6 +223,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
 
+            // Kuyruk (gelen arama grupları) özeti: santral queue_log, yalnız tarih filtresi uygulanır
+            case 'kuyruk': {
+                if (!$kuyrukGorur) throw new RuntimeException('Kuyruk raporunu görme yetkiniz yok.');
+                $bas = DateTime::createFromFormat('Y-m-d', (string)($_POST['tarih_bas'] ?? '')) ?: new DateTime('today');
+                $bit = DateTime::createFromFormat('Y-m-d', (string)($_POST['tarih_bit'] ?? '')) ?: clone $bas;
+                if ($bit < $bas) $bit = clone $bas;
+                $rapor = (new SantralGelenGrupServisi($db))->kuyrukRaporu($bas->format('Y-m-d') . ' 00:00:00', (clone $bit)->modify('+1 day')->format('Y-m-d') . ' 00:00:00');
+                if ($rapor === null) throw new RuntimeException('Santral kuyruk kaydı (queue_log) okunamadı.');
+
+                $gruplar = [];
+                foreach ($db->fetchAll("SELECT SantralGelenGruplari_id AS id, SantralGelenGruplari_Ad AS ad, Durum AS aktif FROM SantralGelenGruplari ORDER BY SantralGelenGruplari_Sira, SantralGelenGruplari_Ad") as $g) {
+                    $k = SantralGelenGrupServisi::kuyrukAdi((int)$g['id']);
+                    if (!isset($rapor['gruplar'][$k]) && !(int)$g['aktif']) continue;
+                    $gruplar[] = ['ad' => $g['ad'], 'kuyruk' => $k] + ($rapor['gruplar'][$k] ?? ['gelen' => 0, 'cevaplanan' => 0, 'kapatti' => 0,
+                        'sure_doldu' => 0, 'kimse_yok' => 0, 'sl20' => 0, 'ort_bekleme' => null, 'en_uzun' => null, 'ort_kapatma' => null]);
+                }
+                // PJSIP/<dahili> → personel
+                $kisiler = [];
+                foreach ($db->fetchAll("
+                    SELECT d.SantralDahilileri_DahiliNo AS dahili, LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad, kb.KullaniciBirim_Adi AS birim
+                    FROM SantralDahilileri d
+                    INNER JOIN Kullanicilar k ON k.kullanici_id = d.SantralDahilileri_Kullanici_id
+                    LEFT JOIN KullaniciBirim kb ON kb.KullaniciBirim_id = k.kullanici_birim_id
+                ") as $r) $kisiler['PJSIP/' . $r['dahili']] = $r;
+                $temsilciler = array_map(fn($t) => $t + ['dahili' => preg_replace('#^PJSIP/#', '', $t['ad']), 'birim' => $kisiler[$t['ad']]['birim'] ?? null]
+                                                      + ['personel' => $kisiler[$t['ad']]['ad'] ?? $t['ad']], $rapor['temsilciler']);
+                echo json_encode(['success' => true, 'gruplar' => $gruplar, 'temsilciler' => $temsilciler], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+
             default:
                 throw new InvalidArgumentException('Geçersiz işlem.');
         }
@@ -332,6 +365,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-liste" type="button"><i class="bi bi-list-ul"></i> Çağrılar</button></li>
                     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-temsilci" type="button" id="tabTemsilciBtn"><i class="bi bi-people"></i> Temsilci Özeti</button></li>
                     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-dagilim" type="button" id="tabDagilimBtn"><i class="bi bi-bar-chart"></i> Saat / Gün</button></li>
+                    <?php if ($kuyrukGorur): ?>
+                    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-kuyruk" type="button" id="tabKuyrukBtn"><i class="bi bi-people-fill"></i> Kuyruk</button></li>
+                    <?php endif; ?>
                 </ul>
                 <div class="tab-content bg-body p-3 border border-top-0 rounded-bottom">
                     <div class="tab-pane fade show active" id="tab-liste">
@@ -362,6 +398,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <div class="col-lg-6"><h6>Güne göre</h6><div id="grafikGun"></div></div>
                         </div>
                     </div>
+                    <?php if ($kuyrukGorur): ?>
+                    <div class="tab-pane fade" id="tab-kuyruk">
+                        <div class="small text-muted mb-2"><i class="bi bi-info-circle"></i> Gelen arama gruplarına (ACD) düşen çağrılar; santral kuyruk kaydından okunur. Yalnız <strong>tarih</strong> filtresi uygulanır, dahiliden yapılan test aramaları (801…) sayılmaz.</div>
+                        <h6>Gruplar</h6>
+                        <div class="table-responsive mb-4">
+                            <table class="table table-sm table-bordered table-hover ozet-tablo mb-0">
+                                <thead><tr>
+                                    <th>Grup</th><th class="text-end">Gelen</th><th class="text-end">Cevaplanan</th>
+                                    <th class="text-end" title="Arayan kuyrukta beklerken kapattı">Kapatıp gitti</th>
+                                    <th class="text-end" title="En fazla bekleme süresi doldu, Kimse yok anonsu çalındı">Süre doldu</th>
+                                    <th class="text-end" title="Beklerken müsait temsilci kalmadı">Kimse yok</th>
+                                    <th class="text-end" title="Cevaplanan / gelen">Cevaplanma</th>
+                                    <th class="text-end" title="20 saniye içinde cevaplanan / gelen (servis seviyesi)">20 sn içinde</th>
+                                    <th class="text-end" title="Cevaplanan çağrıların kuyrukta ortalama bekleme süresi">Ort. bekleme</th>
+                                    <th class="text-end">En uzun bekleme</th>
+                                    <th class="text-end" title="Kapatıp gidenlerin kapatmadan önce ortalama beklediği süre">Kapatan ort. bekleme</th>
+                                </tr></thead>
+                                <tbody id="kuyrukGrupGovde"></tbody>
+                            </table>
+                        </div>
+                        <h6>Temsilciler <small class="text-muted">(kuyruktan gelen çağrılar)</small></h6>
+                        <div class="table-responsive">
+                            <table class="table table-sm table-bordered table-hover ozet-tablo mb-0">
+                                <thead><tr>
+                                    <th>Temsilci</th><th>Dahili</th><th>Birim</th><th class="text-end">Bağlanan</th>
+                                    <th class="text-end" title="Telefonu çaldı ama açmadı; çağrı sıradakine geçti">Çaldı, açmadı</th>
+                                    <th class="text-end" title="Bağlanan / (bağlanan + açmadı)">Açma oranı</th><th class="text-end">Ort. konuşma</th>
+                                </tr></thead>
+                                <tbody id="kuyrukTemsilciGovde"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <?php endif; ?>
                 </div>
             </div>
         </div>
@@ -466,10 +535,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }, 'json');
     }
 
+    function kuyrukYukle() {
+        $.post('', Object.assign({ action: 'kuyruk' }, filtre), r => {
+            if (!r.success) { $('#kuyrukGrupGovde').html(`<tr><td colspan="11" class="text-center text-muted p-3">${esc(r.message)}</td></tr>`); $('#kuyrukTemsilciGovde').empty(); return; }
+            const yuzde = (a, b) => b ? '%' + Math.round(a / b * 100) : '—';
+            const sn = v => v === null || v === undefined ? '—' : sure(v);
+            $('#kuyrukGrupGovde').html(r.gruplar.length ? r.gruplar.map(g => `<tr>
+                <td>${esc(g.ad)} <small class="text-muted font-monospace">${esc(g.kuyruk)}</small></td>
+                <td class="text-end fw-bold">${g.gelen}</td><td class="text-end text-success">${g.cevaplanan}</td>
+                <td class="text-end ${g.kapatti ? 'text-danger' : ''}">${g.kapatti}</td>
+                <td class="text-end ${g.sure_doldu ? 'text-danger' : ''}">${g.sure_doldu}</td>
+                <td class="text-end ${g.kimse_yok ? 'text-danger' : ''}">${g.kimse_yok}</td>
+                <td class="text-end">${yuzde(g.cevaplanan, g.gelen)}</td><td class="text-end">${yuzde(g.sl20, g.gelen)}</td>
+                <td class="text-end">${sn(g.ort_bekleme)}</td><td class="text-end">${sn(g.en_uzun)}</td><td class="text-end">${sn(g.ort_kapatma)}</td></tr>`).join('')
+                : '<tr><td colspan="11" class="text-center text-muted p-3">Gelen arama grubu yok.</td></tr>');
+            $('#kuyrukTemsilciGovde').html(r.temsilciler.length ? r.temsilciler.map(t => `<tr>
+                <td>${esc(t.personel)}</td><td class="font-monospace">${esc(t.dahili)}</td><td>${esc(t.birim || '')}</td>
+                <td class="text-end fw-bold">${t.baglanan}</td><td class="text-end ${t.acmadi ? 'text-danger' : ''}">${t.acmadi}</td>
+                <td class="text-end">${yuzde(t.baglanan, t.baglanan + t.acmadi)}</td><td class="text-end">${sn(t.ort_konusma)}</td></tr>`).join('')
+                : '<tr><td colspan="7" class="text-center text-muted p-3">Bu aralıkta kuyruktan çağrı alan temsilci yok.</td></tr>');
+        }, 'json');
+    }
+
     function hepsiniYukle() {
         istatistik(); listeKur();
         if ($('#tab-temsilci').hasClass('active')) temsilciYukle();
         if ($('#tab-dagilim').hasClass('active')) dagilimYukle();
+        if ($('#tab-kuyruk').hasClass('active')) kuyrukYukle();
     }
 
     $(document).ready(function () {
@@ -477,6 +569,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         hepsiniYukle();
         $('#tabTemsilciBtn').on('shown.bs.tab', temsilciYukle);
         $('#tabDagilimBtn').on('shown.bs.tab', dagilimYukle);
+        $('#tabKuyrukBtn').on('shown.bs.tab', kuyrukYukle);
         $('button[data-bs-toggle="tab"]').on('shown.bs.tab', () => $.fn.dataTable.tables({ visible: true, api: true }).columns.adjust());
 
         $('#filtreForm').on('submit', function (e) { e.preventDefault(); filtre = formVeri(); hepsiniYukle(); showToast('Filtre uygulandı', 'info'); });

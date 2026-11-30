@@ -395,6 +395,62 @@ final class SantralGelenGrupServisi
         return $q;
     }
 
+    /**
+     * Kuyruk raporu (santral queue_log, [bas, bit) aralığı). Dahiliden test çağrıları (8XX: arayan 1-4 hane) sayılmaz.
+     * gruplar: kuyruk => gelen, cevaplanan, kapatti (arayan kapattı), sure_doldu, kimse_yok, sl20 (20 sn içinde cevap),
+     *          ort_bekleme / en_uzun (sn), ort_kapatma (kapatanın beklediği)
+     * temsilciler: [ad (queue_log: PJSIP/<dahili>), baglanan, acmadi (çaldı açmadı), ort_konusma (sn)
+     * JOINEMPTY: Asterisk kendisi yazmaz (müsait üye yokken çağrı kuyruğa hiç girmez); dialplan gelen-yonlendir QueueLog() ile yazar.
+ * queue_log okunamazsa null.
+     */
+    public function kuyrukRaporu(string $bas, string $bit): ?array
+    {
+        $testHaric = "callid NOT IN (SELECT callid FROM queue_log WHERE event IN ('ENTERQUEUE', 'JOINEMPTY') AND time >= ? AND time < ? AND data2 REGEXP '^[0-9]{1,4}$')";
+        try {
+            $st = $this->pdo()->prepare("
+                SELECT queuename AS kuyruk,
+                       SUM(event IN ('ENTERQUEUE', 'JOINEMPTY')) AS gelen,
+                       SUM(event = 'CONNECT') AS cevaplanan,
+                       SUM(event = 'ABANDON') AS kapatti,
+                       SUM(event = 'EXITWITHTIMEOUT') AS sure_doldu,
+                       SUM(event IN ('EXITEMPTY', 'EXITWITHKEY', 'JOINEMPTY')) AS kimse_yok,
+                       SUM(event = 'CONNECT' AND CAST(data1 AS UNSIGNED) <= 20) AS sl20,
+                       ROUND(AVG(CASE WHEN event = 'CONNECT' THEN CAST(data1 AS UNSIGNED) END)) AS ort_bekleme,
+                       MAX(CASE WHEN event = 'CONNECT' THEN CAST(data1 AS UNSIGNED)
+                                WHEN event IN ('ABANDON', 'EXITWITHTIMEOUT', 'EXITEMPTY', 'EXITWITHKEY') THEN CAST(data3 AS UNSIGNED) END) AS en_uzun,
+                       ROUND(AVG(CASE WHEN event = 'ABANDON' THEN CAST(data3 AS UNSIGNED) END)) AS ort_kapatma
+                FROM queue_log
+                WHERE time >= ? AND time < ? AND queuename LIKE 'grup-%' AND $testHaric
+                GROUP BY queuename
+            ");
+            $st->execute([$bas, $bit, $bas, $bit]);
+            $gruplar = [];
+            foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $k = $r['kuyruk']; unset($r['kuyruk']);
+                $gruplar[$k] = ['kuyruk' => $k] + array_map(fn($v) => $v === null ? null : (int)$v, $r);
+            }
+
+            $st = $this->pdo()->prepare("
+                SELECT agent AS ad,
+                       SUM(event = 'CONNECT') AS baglanan,
+                       SUM(event = 'RINGNOANSWER') AS acmadi,
+                       ROUND(AVG(CASE WHEN event IN ('COMPLETECALLER', 'COMPLETEAGENT') THEN CAST(data2 AS UNSIGNED) END)) AS ort_konusma
+                FROM queue_log
+                WHERE time >= ? AND time < ? AND queuename LIKE 'grup-%' AND agent NOT IN ('', 'NONE') AND $testHaric
+                GROUP BY agent
+                HAVING baglanan > 0 OR acmadi > 0
+                ORDER BY baglanan DESC, acmadi DESC
+            ");
+            $st->execute([$bas, $bit, $bas, $bit]);
+            $temsilciler = array_map(fn($r) => ['ad' => $r['ad'], 'baglanan' => (int)$r['baglanan'], 'acmadi' => (int)$r['acmadi'],
+                                                 'ort_konusma' => $r['ort_konusma'] === null ? null : (int)$r['ort_konusma']], $st->fetchAll(PDO::FETCH_ASSOC));
+            return ['gruplar' => $gruplar, 'temsilciler' => $temsilciler];
+        } catch (Throwable $e) {
+            error_log('[SantralGelenGrup] kuyrukRaporu: ' . $e->getMessage());
+            return null;
+        }
+    }
+
     /** Santraldeki kuyruk üyeliklerinin anlık durumu: interface => paused (sayfadaki üye listesi için) */
     public function santralUyeDurumu(int $grupId): array
     {
