@@ -55,6 +55,13 @@ $impersonate = Auth::isImpersonating();
         <div class="alert alert-warning small">Başka kullanıcı olarak girişte telefon kullanılamaz.</div>
     <?php else: ?>
 
+    <!-- Panel oturumu süre dolunca kapandı: telefon SIP kaydını bıraktı, girişten sonra kendiliğinden bağlanır -->
+    <div id="oturumUyari" class="alert alert-warning small d-none">
+        <strong><i class="bi bi-lock"></i> Panel oturumunuz sona erdi.</strong>
+        Telefon kapatıldı, size çağrı gelmez. <a href="/admin/login.php" target="_blank" rel="opener">Tekrar giriş yapın</a>;
+        giriş sonrası telefon kendiliğinden bağlanır.
+    </div>
+
     <!-- Başlatma: mikrofon izni + ses kilidinin açılması için kullanıcı tıklaması gerekir -->
     <div id="baslatKutu" class="card arama-kart mb-3">
         <div class="card-body text-center">
@@ -161,7 +168,7 @@ $impersonate = Auth::isImpersonating();
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="/admin/assets/js/vendor/jssip.min.js?v=3.10.1"></script>
-<script src="/admin/assets/js/santral-telefon.js?v=8"></script>
+<script src="/admin/assets/js/santral-telefon.js?v=9"></script>
 <?php endif; ?>
 </body>
 </html>

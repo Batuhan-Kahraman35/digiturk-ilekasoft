@@ -49,10 +49,16 @@
         if (KANAL) KANAL.postMessage({ tip: 'durum', durum: oturum ? (oturum.isEstablished() ? 'gorusme' : 'caliyor') : durum, metin: durumMetni, dahili: kimlik ? kimlik.dahili : null, temsilci: td });
     }
 
+    /** Panel oturumu düştüyse (401) telefonu kapat; yanıtı aynen geçir */
+    function oturumKontrol(r) {
+        if (r.status === 401) oturumBitti();
+        return r;
+    }
+
     function kimlikAl() {
         return fetch('/admin/api/santral-kimlik.php', {
             method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        }).then(function (r) { return r.json(); }).then(function (d) {
+        }).then(oturumKontrol).then(function (r) { return r.json(); }).then(function (d) {
             if (!d.success) throw new Error(d.message || 'Kimlik alınamadı');
             kimlik = d;
             $('dahiliNo').textContent = d.dahili;
@@ -202,6 +208,7 @@
                     if (e.originator === 'local') veri.neden = 'temsilci çalarken kapattı';
                 }
             }
+            if (oturumBitti.gorusmeSonu) { oturumBitti.gorusmeSonu = false; setTimeout(oturumBitti, 1500); }
             var dahiliGorusme = String(karsiNo).replace(/\D/g, '').length < 10;
             if (s._cevaplandi && !dahiliGorusme) dispoBekle(karsiNo); // sunucu yanıtına kadar yeni çağrı yok
             cagriBildir(veri);
@@ -326,7 +333,7 @@
         return fetch('/admin/api/santral-cagri.php', {
             method: 'POST', credentials: 'same-origin', body: new URLSearchParams(veri),
             headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        }).then(function (r) {
+        }).then(oturumKontrol).then(function (r) {
             return r.json().then(function (d) { d._http = r.status; return d; });
         }).then(function (d) {
             if (!d.success) { var h = new Error(d.message || 'İşlem başarısız'); h.http = d._http; throw h; }
@@ -446,7 +453,7 @@
         return fetch('/admin/api/santral-durum.php', {
             method: 'POST', credentials: 'same-origin', body: new URLSearchParams(veri),
             headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        }).then(function (r) { return r.json(); }).then(function (d) {
+        }).then(oturumKontrol).then(function (r) { return r.json(); }).then(function (d) {
             if (!d.success) throw new Error(d.message || 'İşlem başarısız');
             return d;
         });
@@ -465,6 +472,7 @@
         }
         if ('talep' in d) temsilci.talep = d.talep;
         if (d.secilebilir) temsilci.secilebilir = d.secilebilir;
+        if ('otomatik' in d) { otomatik = d.otomatik; idleBaslat(); }
         liderDegisimKontrol();
         talepKontrol();
         kutular();
@@ -516,16 +524,149 @@
         if (nabizSayaci) return; // REGISTER yenilemelerinde tekrar çalışmasın
         // 20 sn: takım liderinin yaptığı durum değişikliği de bu nabızla gelir
         nabizSayaci = setInterval(function () {
+            if (oturumYok) return;
             durumApi({ action: 'nabiz' }).then(temsilciGuncelle).catch(function (e) { log('Nabız: ' + e.message); });
         }, 20000);
         temsilciSaat = setInterval(sureCiz, 1000);
+        setInterval(masaKontrol, 15000);   // otomatik mola (yedek yöntem + kaçan geçişler)
+        setInterval(oturumBekci, 60000);   // panel oturumunu temsilci aktifken / görüşmedeyken uzat
+        oturumBekci();
         durumApi({ action: 'anlik' }).then(function (d) {
             temsilciGuncelle(d);
             var k = d.durum ? d.durum.kod : null;
             if (bekleyenSonuc) temsilciGec('dispo', bekleyenSonuc.basvuru ? 'Başvuru #' + bekleyenSonuc.basvuru.id : 'Numara: ' + bekleyenSonuc.numara);
             else if (!k || k === 'cevrimdisi' || CAGRI_DURUMLARI.indexOf(k) >= 0) bosaCik();
-            // Mola vb. sırasında pencere yenilendiyse o durumda kalınır
+            // Otomatik moladayken pencere yenilendiyse temsilci bilgisayar başında demektir: Hazır'a (elle seçilen molaya dokunulmaz)
+            else if (k !== 'hazir') durumApi({ action: 'otomatik_donus' }).then(function (o) { temsilciGuncelle(o); if (o.dondu) hosgeldin(); }).catch(function () {});
         }).catch(function (e) { log('Durum alınamadı: ' + e.message); });
+    }
+
+    // ─── Bilgisayar başında mı? (otomatik mola) ──────────────────────────────
+    // Tercih: Chrome/Edge Idle Detection (bilgisayarın tamamında fare/klavye + ekran kilidi; "Telefonu Başlat"ta bir kez izin).
+    // Yedek: bu pencere + panel sekmelerindeki hareket (header {tip:'aktivite'} gönderir).
+    // Ayar Durum Tanımları'ndan gelir (otomatik = {kod, ad, dk, kilit}); yalnız Hazır'dan geçilir, dönüşte Hazır'a.
+
+    var otomatik = null, sonAktivite = Date.now(), uzakta = false, sonMolaIstek = 0;
+    var idleDedektor = null, idleIptal = null, idleEsikDk = null, idleKullanici = 'active', idleEkran = 'unlocked';
+
+    function aktiviteVar() {
+        sonAktivite = Date.now();
+        if (uzakta && !idleDedektor) masaKontrol();
+    }
+    ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart'].forEach(function (ev) {
+        document.addEventListener(ev, aktiviteVar, { passive: true });
+    });
+
+    function idleBaslat() {
+        if (!('IdleDetector' in window) || !otomatik || !(otomatik.dk || otomatik.kilit)) return;
+        var esikDk = Math.max(1, otomatik.dk || 5);
+        if (idleDedektor && idleEsikDk === esikDk) return;
+        navigator.permissions.query({ name: 'idle-detection' }).then(function (p) {
+            if (p.state !== 'granted') {
+                if (!idleBaslat.uyarildi) { idleBaslat.uyarildi = true; log('Bilgisayar geneli hareketsizlik izni yok; yalnız panel hareketleri izleniyor'); }
+                return;
+            }
+            if (idleIptal) idleIptal.abort();
+            idleIptal = new AbortController();
+            var d = new IdleDetector();
+            d.addEventListener('change', function () {
+                idleKullanici = d.userState; idleEkran = d.screenState;
+                if (d.userState === 'active') sonAktivite = Date.now();
+                masaKontrol();
+            });
+            return d.start({ threshold: esikDk * 60000, signal: idleIptal.signal }).then(function () {
+                idleDedektor = d; idleEsikDk = esikDk;
+                log('Hareketsizlik algılama açık (' + esikDk + ' dk' + (otomatik.kilit ? ', ekran kilidi' : '') + ')');
+            });
+        }).catch(function (e) { log('Hareketsizlik algılama başlatılamadı: ' + e.message); });
+    }
+
+    /** Temsilci bilgisayar başında mı (oturum bekçisi de kullanır) */
+    function masadaMi() {
+        if (idleDedektor) return idleKullanici === 'active' && idleEkran === 'unlocked';
+        var dk = otomatik && otomatik.dk ? otomatik.dk : 5;
+        return Date.now() - sonAktivite < dk * 60000;
+    }
+
+    function masaKontrol() {
+        if (oturumYok || !otomatik || !temsilci || !temsilci.durum) return;
+        var kilitli = !!idleDedektor && idleEkran === 'locked';
+        var hareketsiz = idleDedektor ? idleKullanici === 'idle'
+                                      : (!!otomatik.dk && Date.now() - sonAktivite >= otomatik.dk * 60000);
+        var simdiUzakta = (kilitli && otomatik.kilit) || (hareketsiz && !!otomatik.dk);
+        if (simdiUzakta) {
+            uzakta = true;
+            // Görüşme / Dispo bittikten sonra da hâlâ uzaktaysa geçilir (30 sn'de bir dener; sunucu yalnız Hazır'dan geçirir)
+            if (temsilci.durum.kod === 'hazir' && !oturum && !bekleyenSonuc && Date.now() - sonMolaIstek > 30000) {
+                sonMolaIstek = Date.now();
+                durumApi({ action: 'otomatik_mola', sebep: kilitli ? 'kilit' : 'hareketsiz' }).then(function (d) {
+                    temsilciGuncelle(d);
+                    if (d.durum && d.durum.kod !== 'hazir') log('Bilgisayar başında değilsiniz → ' + d.durum.ad);
+                }).catch(function (e) { log('Otomatik mola: ' + e.message); });
+            }
+        } else if (uzakta) {
+            uzakta = false;
+            durumApi({ action: 'otomatik_donus' }).then(function (d) {
+                temsilciGuncelle(d);
+                if (d.dondu) hosgeldin();
+            }).catch(function (e) { log('Otomatik dönüş: ' + e.message); });
+        }
+    }
+
+    function hosgeldin() {
+        $('liderUyariMetin').textContent = 'Tekrar hoş geldiniz, Hazır durumuna döndünüz.';
+        $('liderUyari').classList.remove('d-none');
+        log('Bilgisayar başına dönüldü → Hazır');
+    }
+
+    // ─── Oturum bekçisi ──────────────────────────────────────────────────────
+    // Panel oturumu girişten itibaren sayılır, işlem yapmak uzatmaz. Telefon açıkken: temsilci bilgisayar başındaysa
+    // ya da görüşme / Dispo sürüyorsa süre bitmeden uzatılır (ana sekmelere de bildirilir). Gerçekten uzaktaysa düşer;
+    // düşünce SIP kaydı bırakılır (masada olmayana çağrı çalmasın), giriş yapılınca kendiliğinden yeniden bağlanır.
+
+    var oturumYok = false, oturumBekleTur = null;
+
+    function oturumIstek(action) {
+        return fetch('/admin/api/oturum.php?action=' + action, {
+            method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        }).then(function (r) { return r.json(); });
+    }
+
+    function oturumBekci() {
+        if (oturumYok) return;
+        oturumIstek('durum').then(function (d) {
+            if (!d.oturum) { oturumBitti(); return; }
+            var mesgul = !!oturum || !!bekleyenSonuc;
+            if (d.kalan < 180 && (mesgul || masadaMi())) {
+                oturumIstek('uzat').then(function (u) {
+                    if (!u.oturum) { oturumBitti(); return; }
+                    log('Oturum uzatıldı (' + (mesgul ? 'görüşme sürüyor' : 'bilgisayar başında') + ')');
+                    if (KANAL) KANAL.postMessage({ tip: 'oturum_uzatildi', kalan: u.kalan });
+                }).catch(function () {});
+            }
+        }).catch(function () { /* ağ hatası: bir sonraki turda */ });
+    }
+
+    function oturumBitti() {
+        if (oturumYok) return;
+        if (oturum) { oturumBitti.gorusmeSonu = true; log('Oturum sona erdi; görüşme bitince telefon kapanacak'); return; }
+        oturumYok = true;
+        log('Panel oturumu sona erdi, telefon kapatıldı');
+        if (ua) { try { ua.stop(); } catch (e) {} }
+        durumYaz('hata', 'Oturum kapandı');
+        $('oturumUyari').classList.remove('d-none');
+        // Giriş yapılınca (aynı tarayıcı, ortak çerez) yeniden bağlan
+        oturumBekleTur = setInterval(function () {
+            oturumIstek('durum').then(function (d) {
+                if (!d.oturum) return;
+                clearInterval(oturumBekleTur);
+                oturumYok = false;
+                $('oturumUyari').classList.add('d-none');
+                log('Oturum açıldı, telefon yeniden bağlanıyor');
+                baglan();
+                cagriApi({ action: 'bekleyen' }).then(function (b) { if (b.cagri && !bekleyenSonuc) dispoAc(b.cagri); }).catch(function () {});
+            }).catch(function () {});
+        }, 10000);
     }
 
     function sureCiz() {
@@ -659,6 +800,13 @@
 
     // ─── Düğmeler ────────────────────────────────────────────────────────────
     $('btnBaslat').addEventListener('click', function () {
+        // Bilgisayar geneli hareketsizlik izni (otomatik mola) kullanıcı tıklamasıyla istenebilir; bir kez verilir
+        if ('IdleDetector' in window) {
+            IdleDetector.requestPermission().then(function (s) {
+                log('Hareketsizlik algılama izni: ' + (s === 'granted' ? 'verildi' : 'verilmedi'));
+                idleBaslat();
+            }).catch(function () {});
+        }
         // Mikrofon izni + ses kilidi bu tıklamayla açılır
         navigator.mediaDevices.getUserMedia({ audio: true }).then(function (akis) {
             akis.getTracks().forEach(function (t) { t.stop(); });
@@ -689,6 +837,7 @@
             var m = e.data || {};
             if (m.tip === 'sor') yayinla();
             if (m.tip === 'ara') { try { window.focus(); } catch (x) {} ara(m.numara, m.basvuruId); }
+            if (m.tip === 'aktivite') aktiviteVar(); // panel sekmesinde fare / klavye (yedek hareketsizlik yöntemi)
         };
     }
 

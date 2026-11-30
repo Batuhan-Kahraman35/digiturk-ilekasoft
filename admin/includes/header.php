@@ -335,6 +335,16 @@ if (($user['departman_id'] ?? null) == 1 && isset($db)) {
                     });
                     if (kanal) {
                         kanal.onmessage = function (e) { if (e.data && e.data.tip === 'durum') goster(e.data); };
+                        // Otomatik mola yedek yöntemi: panel sekmesindeki fare / klavye hareketi telefon penceresine (en fazla 30 sn'de bir)
+                        var sonAktivite = 0;
+                        ['mousemove', 'mousedown', 'keydown', 'wheel'].forEach(function (ev) {
+                            document.addEventListener(ev, function () {
+                                var n = Date.now();
+                                if (n - sonAktivite < 30000) return;
+                                sonAktivite = n;
+                                kanal.postMessage({ tip: 'aktivite' });
+                            }, { passive: true });
+                        });
                         kanal.postMessage({ tip: 'sor' });
                     }
                 });

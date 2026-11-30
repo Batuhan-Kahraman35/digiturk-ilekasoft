@@ -44,7 +44,7 @@ $departman  = (int)($_SESSION['user_departman_id'] ?? 0);
 $action     = (string)($_POST['action'] ?? '');
 $servis     = new SantralTemsilciDurum();
 
-$temsilciIslemleri = ['anlik', 'gec', 'talep', 'talep_iptal', 'talep_goruldu', 'onayli_gec', 'nabiz'];
+$temsilciIslemleri = ['anlik', 'gec', 'talep', 'talep_iptal', 'talep_goruldu', 'onayli_gec', 'nabiz', 'otomatik_mola', 'otomatik_donus'];
 if (in_array($action, $temsilciIslemleri, true) && Auth::isImpersonating()) {
     santralDurumCevap(403, ['success' => false, 'message' => 'Başka kullanıcı olarak girişte kullanılamaz.']);
 }
@@ -54,7 +54,7 @@ try {
         case 'anlik':
             santralDurumCevap(200, ['success' => true]
                 + $servis->anlik($kid)
-                + ['secilebilir' => $servis->secilebilirler($kid)]);
+                + ['secilebilir' => $servis->secilebilirler($kid), 'otomatik' => $servis->otomatikAyar()]);
 
         case 'gec':
             $kod = (string)($_POST['kod'] ?? '');
@@ -84,7 +84,15 @@ try {
 
         case 'nabiz':
             $servis->nabiz($kid);
-            santralDurumCevap(200, ['success' => true] + $servis->anlik($kid));
+            santralDurumCevap(200, ['success' => true] + $servis->anlik($kid) + ['otomatik' => $servis->otomatikAyar()]);
+
+        // Otomatik mola: telefon penceresi hareketsizlik / ekran kilidi bildirir (yalnız Hazır'dan, sunucu doğrular)
+        case 'otomatik_mola':
+            santralDurumCevap(200, ['success' => true] + $servis->otomatikMola($kid, (string)($_POST['sebep'] ?? '')));
+
+        // Temsilci döndü: otomatik moladaysa Hazır'a (elle seçilen molaya dokunulmaz)
+        case 'otomatik_donus':
+            santralDurumCevap(200, ['success' => true] + $servis->otomatikDonus($kid));
 
         case 'bekleyenler':
             if (!$servis->onayciDepartmanMi($departman)) santralDurumCevap(200, ['success' => true, 'talepler' => []]);

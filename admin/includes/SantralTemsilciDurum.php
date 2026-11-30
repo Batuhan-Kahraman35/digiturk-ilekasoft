@@ -36,23 +36,27 @@ final class SantralTemsilciDurum
     public function tanimlar(): array
     {
         if ($this->tanimOnbellek !== null) return $this->tanimOnbellek;
+        // SELECT *: sonradan eklenen kolonlar (otomatik mola) yoksa özellik kapalı sayılır, sorgu bozulmaz
         $satirlar = $this->db->fetchAll("
-            SELECT SantralTemsilciDurumlari_id AS id, SantralTemsilciDurumlari_Kod AS kod, SantralTemsilciDurumlari_Ad AS ad,
-                   SantralTemsilciDurumlari_Renk AS renk, SantralTemsilciDurumlari_Ikon AS ikon,
-                   SantralTemsilciDurumlari_SistemDurumu AS sistem, SantralTemsilciDurumlari_CagriAlir AS cagri_alir,
-                   SantralTemsilciDurumlari_KuyrukBeklet AS kuyruk_beklet,
-                   SantralTemsilciDurumlari_AzamiSureDk AS azami_dk, SantralTemsilciDurumlari_GunlukLimitDk AS gunluk_dk,
-                   SantralTemsilciDurumlari_OnaylayanDepartman_ID AS onay_departman
-            FROM dbo.SantralTemsilciDurumlari
+            SELECT * FROM dbo.SantralTemsilciDurumlari
             WHERE Durum = 1
             ORDER BY SantralTemsilciDurumlari_Sira, SantralTemsilciDurumlari_id
         ");
         $this->tanimOnbellek = [];
-        foreach ($satirlar as $s) {
-            foreach (['id', 'azami_dk', 'gunluk_dk', 'onay_departman'] as $a) {
-                $s[$a] = $s[$a] === null ? null : (int)$s[$a];
-            }
-            foreach (['sistem', 'cagri_alir', 'kuyruk_beklet'] as $a) $s[$a] = (bool)$s[$a];
+        $int = fn($v) => $v === null ? null : (int)$v;
+        foreach ($satirlar as $r) {
+            $p = 'SantralTemsilciDurumlari_';
+            $s = [
+                'id' => (int)$r[$p . 'id'], 'kod' => $r[$p . 'Kod'], 'ad' => $r[$p . 'Ad'],
+                'renk' => $r[$p . 'Renk'], 'ikon' => $r[$p . 'Ikon'],
+                'sistem' => (bool)$r[$p . 'SistemDurumu'], 'cagri_alir' => (bool)$r[$p . 'CagriAlir'],
+                'kuyruk_beklet' => (bool)$r[$p . 'KuyrukBeklet'],
+                'azami_dk' => $int($r[$p . 'AzamiSureDk']), 'gunluk_dk' => $int($r[$p . 'GunlukLimitDk']),
+                'onay_departman' => $int($r[$p . 'OnaylayanDepartman_ID']),
+                // Otomatik mola: bu kadar dk hareketsizlikte / ekran kilitlenince Hazır'dan bu duruma geç
+                'hareketsiz_dk' => $int($r[$p . 'HareketsizDk'] ?? null),
+                'ekran_kilidinde' => (bool)($r[$p . 'EkranKilidinde'] ?? false),
+            ];
             $this->tanimOnbellek[$s['kod']] = $s;
         }
         return $this->tanimOnbellek;
@@ -141,6 +145,50 @@ final class SantralTemsilciDurum
             'cagri_alir' => $t['cagri_alir'], 'sistem' => $t['sistem'],
             'azami_dk' => $t['azami_dk'], 'sure_sn' => $sureSn,
         ];
+    }
+
+    // ─── Otomatik mola (bilgisayar başında değil) ──────────────────────────
+
+    /** Otomatik mola ayarı: hareketsizlik dk / ekran kilidi olan ilk elle seçilen durum; yoksa null (özellik kapalı) */
+    public function otomatikAyar(): ?array
+    {
+        foreach ($this->tanimlar() as $t) {
+            if ($t['sistem'] || $t['kod'] === 'hazir') continue;
+            if ($t['hareketsiz_dk'] || $t['ekran_kilidinde']) {
+                return ['kod' => $t['kod'], 'ad' => $t['ad'], 'dk' => $t['hareketsiz_dk'], 'kilit' => $t['ekran_kilidinde']];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Telefon penceresi temsilcinin hareketsiz / ekranı kilitli olduğunu bildirdi: Hazır'daysa otomatik mola
+     * durumuna geçirilir. Sistem geçişidir, takım lideri onayı aranmaz (ACD'de de bekletilir).
+     */
+    public function otomatikMola(int $kid, string $sebep): array
+    {
+        $ayar = $this->otomatikAyar();
+        $simdiki = $this->anlik($kid)['durum'];
+        if (!$ayar || !$simdiki || $simdiki['kod'] !== 'hazir') return $this->anlik($kid); // yalnız Hazır'dan
+        if ($sebep === 'kilit' && !$ayar['kilit']) return $this->anlik($kid);
+        if ($sebep !== 'kilit' && !$ayar['dk']) return $this->anlik($kid);
+        $aciklama = $sebep === 'kilit' ? 'Otomatik: ekran kilitlendi' : 'Otomatik: ' . $ayar['dk'] . ' dk hareketsiz';
+        return $this->gec($kid, $ayar['kod'], $kid, $aciklama);
+    }
+
+    /** Temsilci döndü: durum otomatik moladaysa (açıklama "Otomatik:") Hazır'a; elle seçilen / liderin molasına dokunulmaz */
+    public function otomatikDonus(int $kid): array
+    {
+        $r = $this->db->fetchOne("
+            SELECT SantralTemsilciDurumGecmisi_Aciklama AS aciklama FROM dbo.SantralTemsilciDurumGecmisi
+            WHERE SantralTemsilciDurumGecmisi_Kullanici_id = ? AND SantralTemsilciDurumGecmisi_Bitis IS NULL
+        ", [$kid]);
+        if ($r && str_starts_with((string)$r['aciklama'], 'Otomatik:') && !str_starts_with((string)$r['aciklama'], 'Otomatik: geri')) {
+            $o = $this->gec($kid, 'hazir', $kid, 'Otomatik: geri döndü');
+            $o['dondu'] = true;
+            return $o;
+        }
+        return $this->anlik($kid) + ['dondu' => false];
     }
 
     // ─── Takım liderinin temsilci durumunu değiştirmesi ─────────────────────

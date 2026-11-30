@@ -155,10 +155,24 @@
     }
 
     // ── Sayaç ──────────────────────────────────────────────────────────
+    var sonKontrol = false;
     function tik() {
         kalan--;
 
-        if (kalan <= 0) { zamanAsimi(); return; }
+        // Süre bitti görünüyor: oturum başka yerden (panel telefonu / başka sekme) uzatılmış olabilir,
+        // yönlendirmeden önce sunucuya sorulur
+        if (kalan <= 0) {
+            if (sonKontrol) return;
+            sonKontrol = true;
+            istek('durum')
+                .then(function (d) {
+                    sonKontrol = false;
+                    if (d && d.oturum && d.kalan > 0) { kalan = d.kalan; if (kalan > UYARI_ESIGI) pencereKapat(); return; }
+                    zamanAsimi();
+                })
+                .catch(function () { sonKontrol = false; zamanAsimi(); });
+            return;
+        }
 
         if (kalan <= UYARI_ESIGI) {
             pencereAc();
@@ -177,6 +191,16 @@
         document.addEventListener('visibilitychange', function () {
             if (!document.hidden) senkronize();
         });
+
+        // Panel telefonu temsilci aktifken / görüşmedeyken oturumu uzatır ve bildirir: sayaç ve uyarı güncellenir
+        if ('BroadcastChannel' in window) {
+            new BroadcastChannel('santral-telefon').addEventListener('message', function (e) {
+                var m = e.data || {};
+                if (m.tip !== 'oturum_uzatildi' || !m.kalan) return;
+                kalan = parseInt(m.kalan, 10) || kalan;
+                if (acik && kalan > UYARI_ESIGI) pencereKapat();
+            });
+        }
     }
 
     // ── Oturumu biten isteklerin yakalanması ───────────────────────────
