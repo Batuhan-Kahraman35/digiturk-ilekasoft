@@ -79,6 +79,11 @@ $impersonate = Auth::isImpersonating();
                 <input type="text" class="form-control form-control-sm mt-1 d-none" id="durumNot" maxlength="250" placeholder="Takım liderine not (isteğe bağlı)">
             </div>
             <div id="talepAlan" class="alert py-1 px-2 small mt-2 mb-0 d-none"></div>
+            <!-- Takım lideri durumu değiştirdi -->
+            <div id="liderUyari" class="alert alert-info py-1 px-2 small mt-2 mb-0 d-none">
+                <div id="liderUyariMetin"></div>
+                <button type="button" class="btn btn-sm btn-link p-0 mt-1" id="btnLiderUyariTamam">Tamam</button>
+            </div>
         </div>
     </div>
 
@@ -156,7 +161,7 @@ $impersonate = Auth::isImpersonating();
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="/admin/assets/js/vendor/jssip.min.js?v=3.10.1"></script>
-<script src="/admin/assets/js/santral-telefon.js?v=7"></script>
+<script src="/admin/assets/js/santral-telefon.js?v=8"></script>
 <?php endif; ?>
 </body>
 </html>

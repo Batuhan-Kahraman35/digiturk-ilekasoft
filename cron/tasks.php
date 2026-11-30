@@ -5161,6 +5161,7 @@ function gorevVoipDahiliMutabakat(array $params, $db): array
     ob_start();
     try {
         require_once dirname(__DIR__) . '/admin/includes/SantralDahiliServisi.php';
+        require_once dirname(__DIR__) . '/admin/includes/SantralGelenGrupServisi.php';
         $kuru = !empty($params['dry']);
         $s = (new SantralDahiliServisi($db))->mutabakat(1, $kuru);
 
@@ -5168,7 +5169,17 @@ function gorevVoipDahiliMutabakat(array $params, $db): array
         foreach ($s['hatalar'] as $h) echo "HATA {$h}\n";
         $ozet = ($kuru ? '[DRY] ' : '') . "Dahili: {$s['aktif']} aktif personel · {$s['acilan']} yeni dahili · "
               . "{$s['kaldirilan']} kaldırıldı · {$s['yetim']} yetim silindi" . ($s['hatalar'] ? ' · ' . count($s['hatalar']) . ' hata' : '');
-        return ['durum' => $s['hatalar'] ? 2 : 1, 'sonuc' => $ozet, 'cikti' => ob_get_clean()];
+
+        // Gelen arama grupları: birime yeni katılan / ayrılan personel kuyruk üyeliğine yansısın
+        $hata = (bool)$s['hatalar'];
+        if (!$kuru) {
+            $g = (new SantralGelenGrupServisi($db))->tumunuSenkronEt(1);
+            foreach ($g['hatalar'] as $h) echo "HATA {$h}\n";
+            $ozet .= " | Gruplar: {$g['grup']} grup · {$g['uye']} üye" . ($g['silinen'] ? " · {$g['silinen']} eski kuyruk silindi" : '')
+                   . ($g['hatalar'] ? ' · ' . count($g['hatalar']) . ' hata' : '');
+            $hata = $hata || $g['hatalar'];
+        }
+        return ['durum' => $hata ? 2 : 1, 'sonuc' => $ozet, 'cikti' => ob_get_clean()];
     } catch (Throwable $e) {
         return ['durum' => 2, 'sonuc' => 'Dahili eşitleme hatası: ' . $e->getMessage(), 'cikti' => ob_get_clean()];
     }

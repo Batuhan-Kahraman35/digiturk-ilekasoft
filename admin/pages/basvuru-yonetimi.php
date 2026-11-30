@@ -1547,98 +1547,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
             }
 
-            // ── Günlük personel kırılımı: her durum değeri için ayrı kutu.
-            //    Bugün oluşturulan başvuruları, Atanan Kullanıcı (agent) ve agent'ın
-            //    birimi bazında, durum değerine göre gruplar ──
-            case 'stats_kirilim': {
-                $wParts  = [];
-                $wParams = [];
-                if ($birimKisitli) {
-                    if (empty($izinliBirimler)) {
-                        echo json_encode(['success' => true, 'data' => ['basvuru' => [], 'iletisim' => []]]);
-                        break;
-                    }
-                    [$wS, $pS] = basvuruBirimKisitWhere(
-                        $izinliBirimler,
-                        't.CallCenterApiLead_ID',
-                        't.AltBayiPersonel_ID',
-                        '(SELECT pp.DigiturkAltBayiPersonel_AltBayiId FROM DigiturkAltBayiPersonel pp WHERE pp.DigiturkAltBayiPersonel_Id = t.AltBayiPersonel_ID)',
-                        't.ReklamLeadFormlari_ID'
-                    );
-                    $wParts[] = $wS;
-                    $wParams  = array_merge($wParams, $pS);
-                }
-                if ($kendiKisitli) {
-                    $wParts[]  = "(t.OlusturanKullanici = ? OR t.Basvurular_AtananKullanici_ID = ?)";
-                    $wParams[] = $kullaniciId;
-                    $wParams[] = $kullaniciId;
-                }
-                $wExtra = $wParts ? (' AND ' . implode(' AND ', $wParts)) : '';
-
-                // Tablo/kolon adları sabit literal (kullanıcı girdisi değil) — enjeksiyon riski yok.
-                // Her durum DEĞERİ için bir kutu; içinde bugüne ait birim → personel → adet.
-                $kirilim = function (string $durumTablo, string $durumIdKol, string $mesajKol,
-                                     string $renkKol, string $basvuruKol, string $durumWhere)
-                                    use ($db, $wExtra, $wParams) {
-                    // Tüm durum değerleri (kaydı olmasa da kutu görünsün)
-                    $durumlar = $db->fetchAll(
-                        "SELECT $durumIdKol AS id, $mesajKol AS ad, $renkKol AS renk
-                         FROM $durumTablo $durumWhere ORDER BY $mesajKol");
-                    // Bugünkü kırılım (durum + birim + personel)
-                    $rows = $db->fetchAll("
-                        SELECT t.$basvuruKol AS DurumId,
-                               ISNULL(kb.KullaniciBirim_Adi, N'Birimsiz') AS BirimAdi,
-                               ISNULL(kb.KullaniciBirim_id, 0)           AS BirimId,
-                               LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS PersonelAd,
-                               COUNT(*) AS Adet
-                        FROM Basvurular t
-                        INNER JOIN kullanicilar   k  ON k.kullanici_id      = t.Basvurular_AtananKullanici_ID
-                        LEFT  JOIN KullaniciBirim kb ON kb.KullaniciBirim_id = k.kullanici_birim_id
-                        WHERE CAST(t.OlusturmaTarihi AS DATE) = CAST(GETDATE() AS DATE)
-                          AND t.$basvuruKol IS NOT NULL
-                          $wExtra
-                        GROUP BY t.$basvuruKol, kb.KullaniciBirim_Adi, kb.KullaniciBirim_id, k.kullanici_ad, k.kullanici_soyad
-                        ORDER BY BirimAdi, Adet DESC, PersonelAd
-                    ", $wParams);
-
-                    // durumId → birimId → kişiler
-                    $map = [];
-                    foreach ($rows as $r) {
-                        $did = (int)$r['DurumId'];
-                        $bid = (int)$r['BirimId'];
-                        if (!isset($map[$did]))       $map[$did] = [];
-                        if (!isset($map[$did][$bid])) $map[$did][$bid] = ['birim' => $r['BirimAdi'], 'toplam' => 0, 'kisiler' => []];
-                        $map[$did][$bid]['kisiler'][] = ['ad' => $r['PersonelAd'], 'adet' => (int)$r['Adet']];
-                        $map[$did][$bid]['toplam']   += (int)$r['Adet'];
-                    }
-
-                    $out = [];
-                    foreach ($durumlar as $d) {
-                        $did      = (int)$d['id'];
-                        $birimler = isset($map[$did]) ? array_values($map[$did]) : [];
-                        $toplam   = 0;
-                        foreach ($birimler as $b) $toplam += $b['toplam'];
-                        $out[] = [
-                            'durumId'  => $did,
-                            'durum'    => $d['ad'],
-                            'renk'     => $d['renk'] ?? null,
-                            'toplam'   => $toplam,
-                            'birimler' => $birimler,
-                        ];
-                    }
-                    return $out;
-                };
-
-                echo json_encode([
-                    'success' => true,
-                    'data'    => [
-                        'basvuru'  => $kirilim('BasvuruDurum', 'BasvuruDurum_id', 'BasvuruDurum_Mesaj', 'BasvuruDurum_Renk', 'BasvuruDurum_ID', ''),
-                        'iletisim' => $kirilim('BasvuruIletisimDurum', 'BasvuruIletisimDurum_id', 'BasvuruIletisimDurum_Mesaj', 'NULL', 'Basvurular_IletisimDurum_ID', 'WHERE Durum = 1'),
-                    ],
-                ]);
-                break;
-            }
-
             case 'api_onizle': {
                 if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok!']); break; }
                 $id = (int)($_POST['id'] ?? 0);
@@ -2151,16 +2059,6 @@ $dagitPlatformlar = $db->fetchAll("
                             </div>
                         </div>
                     </div>
-                </div>
-
-                <!-- Günlük Personel Kırılımı: her durum değeri için ayrı kutu (Atanan Kullanıcı bazında, agent birimine göre) -->
-                <h6 class="text-muted mb-2 mt-1"><i class="bi bi-person-check"></i> Başvuru Durumu — Bugün</h6>
-                <div class="row" id="kirilim-basvuru">
-                    <div class="col-12 text-muted text-center py-2">Yükleniyor...</div>
-                </div>
-                <h6 class="text-muted mb-2 mt-2"><i class="bi bi-telephone"></i> İletişim Durumu — Bugün</h6>
-                <div class="row" id="kirilim-iletisim">
-                    <div class="col-12 text-muted text-center py-2">Yükleniyor...</div>
                 </div>
 
                 <!-- Filtre -->
@@ -3196,63 +3094,6 @@ $dagitPlatformlar = $db->fetchAll("
             $('#stat-kidemsiz').text(r.data.kidemsiz);
             $('#stat-indirilmemis').text(r.data.indirilmemis);
         }, 'json');
-        loadKirilim();
-    }
-
-    // Günlük personel kırılımı: her durum değeri için ayrı kutu
-    function loadKirilim() {
-        $.post('', { action: 'stats_kirilim' }, function (r) {
-            if (!r.success) return;
-            renderKirilimGrid('#kirilim-basvuru', r.data.basvuru, 'primary');
-            renderKirilimGrid('#kirilim-iletisim', r.data.iletisim, 'info');
-        }, 'json');
-    }
-
-    function renderKirilimGrid(containerSel, durumlar, varsayilanRenk) {
-        const $c = $(containerSel);
-        if (!durumlar || !durumlar.length) {
-            $c.html('<div class="col-12 text-muted text-center py-2">Durum tanımı yok</div>');
-            return;
-        }
-        const pre = containerSel.replace('#', '');
-        let html = '';
-        durumlar.forEach(function (d, i) {
-            if (!d.toplam) return; // veri olmayan (bugün kaydı bulunmayan) durum kutusu gizlenir
-            const renk = d.renk || '';
-            const baslikAttr = renk
-                ? `style="background:${renk};color:#fff;cursor:pointer"`
-                : `class="text-bg-${varsayilanRenk}" style="cursor:pointer"`;
-            const cid = `${pre}-box-${i}`;
-            let ic = '';
-            d.birimler.forEach(function (g) {
-                ic += `<div class="mb-2">
-                    <div class="d-flex justify-content-between align-items-center border-bottom pb-1 mb-1">
-                        <strong style="font-size:.8rem"><i class="bi bi-diagram-3 me-1"></i>${escapeHtml(g.birim)}</strong>
-                        <span class="badge bg-secondary">${g.toplam}</span>
-                    </div>`;
-                g.kisiler.forEach(function (k) {
-                    ic += `<div class="d-flex justify-content-between px-1 py-1" style="font-size:.8rem">
-                        <span><i class="bi bi-person me-1 text-muted"></i>${escapeHtml(k.ad)}</span>
-                        <span class="badge bg-light text-dark">${k.adet}</span>
-                    </div>`;
-                });
-                ic += `</div>`;
-            });
-            // İlk yüklemede yalnızca başlık (durum + toplam) görünür; başlığa tıklanınca akordiyon açılır
-            html += `<div class="col-xl-3 col-lg-4 col-md-6 mb-3">
-                <div class="card h-100">
-                    <div class="card-header d-flex justify-content-between align-items-center py-2" ${baslikAttr}
-                         role="button" data-bs-toggle="collapse" data-bs-target="#${cid}" aria-expanded="false" aria-controls="${cid}">
-                        <span style="font-weight:600"><i class="bi bi-chevron-down me-1"></i>${escapeHtml(d.durum)}</span>
-                        <span class="badge bg-light text-dark">${d.toplam}</span>
-                    </div>
-                    <div class="collapse" id="${cid}">
-                        <div class="card-body p-2" style="max-height:280px;overflow:auto">${ic}</div>
-                    </div>
-                </div>
-            </div>`;
-        });
-        $c.html(html || '<div class="col-12 text-muted text-center py-2">Bugün kayıt yok</div>');
     }
 
     // Listeyi yeniden yükle (sayfada kalarak)

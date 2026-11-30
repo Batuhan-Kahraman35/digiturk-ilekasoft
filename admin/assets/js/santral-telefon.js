@@ -465,9 +465,29 @@
         }
         if ('talep' in d) temsilci.talep = d.talep;
         if (d.secilebilir) temsilci.secilebilir = d.secilebilir;
+        liderDegisimKontrol();
         talepKontrol();
         kutular();
     }
+
+    /**
+     * Takım lideri durumu değiştirdiyse (durum.degistiren dolu) her geçiş için bir kez uyarı + kısa ses.
+     * Gösterilen geçiş sessionStorage'da tutulur, pencere yenilense de tekrar çıkmaz.
+     */
+    function liderDegisimKontrol() {
+        var d = temsilci && temsilci.durum;
+        if (!d || !d.degistiren || !d.gecmis_id) return;
+        var anahtar = 'santralLiderUyari';
+        if (sessionStorage.getItem(anahtar) === String(d.gecmis_id)) return;
+        sessionStorage.setItem(anahtar, String(d.gecmis_id));
+        var aciklama = String(d.aciklama || '').replace(/^Takım lideri [^:]*:?\s*/, '');
+        $('liderUyariMetin').textContent = d.degistiren + ' durumunuzu "' + d.ad + '" yaptı.' + (aciklama ? ' Not: ' + aciklama : '');
+        $('liderUyari').classList.remove('d-none');
+        log('Durum takım lideri tarafından değiştirildi: ' + d.ad + ' (' + d.degistiren + ')');
+        try { window.focus(); } catch (e) {}
+        try { zilBaslat(); setTimeout(zilDurdur, 1500); } catch (e) {}
+    }
+    $('btnLiderUyariTamam').addEventListener('click', function () { $('liderUyari').classList.add('d-none'); });
 
     function temsilciGec(kod, aciklama) {
         return durumApi({ action: 'gec', kod: kod, aciklama: aciklama || '' })
@@ -494,9 +514,10 @@
     /** Telefon kayıt olunca bir kez: anlık durumu al, çağrı durumunda kalmışsa toparla */
     function temsilciBaslat() {
         if (nabizSayaci) return; // REGISTER yenilemelerinde tekrar çalışmasın
+        // 20 sn: takım liderinin yaptığı durum değişikliği de bu nabızla gelir
         nabizSayaci = setInterval(function () {
             durumApi({ action: 'nabiz' }).then(temsilciGuncelle).catch(function (e) { log('Nabız: ' + e.message); });
-        }, 60000);
+        }, 20000);
         temsilciSaat = setInterval(sureCiz, 1000);
         durumApi({ action: 'anlik' }).then(function (d) {
             temsilciGuncelle(d);

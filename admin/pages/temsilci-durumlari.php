@@ -158,13 +158,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'aciklama' => $s['aciklama'],
                         'mola_dk' => intdiv($ozet[(int)$s['kid']]['mola'] ?? 0, 60),
                         'cagri_dk' => intdiv($ozet[(int)$s['kid']]['cagri'] ?? 0, 60),
+                        // Lider bu temsilcinin durumunu değiştirebilir mi (admin herkesi, onaycı departman kendi birimini)
+                        'yonet' => $servis->yonetebilirMi($kid, $departman, (int)$s['kid']),
                     ];
                 }
                 echo json_encode([
                     'success' => true,
                     'temsilciler' => $temsilciler,
                     'talepler' => $onayci ? $servis->bekleyenler($kid, $departman) : [],
+                    'secenekler' => $servis->liderSecenekleri(),
                 ], JSON_UNESCAPED_UNICODE);
+                exit;
+
+            // ── Takım lideri temsilcinin durumunu değiştirir (yetki + kurallar servis içinde)
+            case 'durum_degistir':
+                $r = $servis->liderDegistir($kid, $departman, (int)($_POST['temsilci'] ?? 0), (string)($_POST['kod'] ?? ''), $_POST['not'] ?? null);
+                echo json_encode(['success' => true, 'message' => 'Durum "' . ($r['durum']['ad'] ?? '') . '" yapıldı, temsilciye bildirim gitti.'], JSON_UNESCAPED_UNICODE);
                 exit;
 
             // ── Durum geçmişi (server-side, iki aşamalı)
@@ -790,7 +799,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                         <div class="mt-1">${rozet(x.durum, x.renk, x.ikon)} ${asim ? '<span class="badge text-bg-danger"><i class="bi bi-alarm"></i> süre aşıldı</span>' : ''}</div>
                         ${x.aciklama ? `<div class="small text-muted text-truncate mt-1" title="${esc(x.aciklama)}">${esc(x.aciklama)}</div>` : ''}
-                        <div class="small text-muted mt-1">Bugün: <i class="bi bi-telephone"></i> ${x.cagri_dk} dk · <i class="bi bi-cup-hot"></i> ${x.mola_dk} dk</div>
+                        <div class="d-flex justify-content-between align-items-center mt-1">
+                            <span class="small text-muted">Bugün: <i class="bi bi-telephone"></i> ${x.cagri_dk} dk · <i class="bi bi-cup-hot"></i> ${x.mola_dk} dk</span>
+                            ${x.yonet && x.kod !== 'cevrimdisi' && !['caliyor', 'cagrida', 'dispo'].includes(x.kod)
+                                ? `<button type="button" class="btn btn-sm btn-outline-secondary py-0 px-1" title="Durumu değiştir" onclick="durumDegistir(${x.kid})"><i class="bi bi-arrow-left-right"></i></button>` : ''}
+                        </div>
                     </div>
                 </div></div>`;
         }).join(''));
@@ -808,6 +821,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <button class="btn btn-outline-danger btn-sm flex-fill" onclick="karar(${x.id}, false)"><i class="bi bi-x-lg"></i> Reddet</button>
                 </div>
             </div></div></div>`).join(''));
+    }
+
+    /** Takım lideri: temsilcinin durumunu değiştir (onaylı durumlar dahil; temsilciye bildirim gider) */
+    function durumDegistir(temsilciKid) {
+        const x = (canliVeri.temsilciler || []).find(t => t.kid === temsilciKid);
+        if (!x) return;
+        const secenek = (canliVeri.secenekler || []).filter(s => s.kod !== x.kod)
+            .map(s => `<option value="${esc(s.kod)}">${esc(s.ad)}</option>`).join('');
+        Swal.fire({
+            title: esc(x.ad),
+            html: `<div class="text-start small mb-2">Şu an: ${rozet(x.durum, x.renk, x.ikon)}</div>
+                   <select id="swDurum" class="form-select mb-2">${secenek}</select>
+                   <input id="swNot" class="form-control" maxlength="200" placeholder="Temsilciye not (isteğe bağlı)">`,
+            showCancelButton: true, confirmButtonText: 'Değiştir', cancelButtonText: 'Vazgeç', focusConfirm: false,
+            didOpen: () => {
+                const $s = $('#swDurum');
+                if ($s.hasClass('select2-hidden-accessible')) $s.select2('destroy');
+                $s.select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $(Swal.getPopup()) });
+            },
+            preConfirm: () => ({ kod: $('#swDurum').val(), not: $('#swNot').val() })
+        }).then(s => {
+            if (!s.isConfirmed || !s.value.kod) return;
+            $.post('', { action: 'durum_degistir', temsilci: temsilciKid, kod: s.value.kod, not: s.value.not || '' }, r => {
+                showToast(r.message, r.success ? 'success' : 'error');
+                canliYukle();
+            }, 'json');
+        });
     }
 
     function karar(id, onay) {

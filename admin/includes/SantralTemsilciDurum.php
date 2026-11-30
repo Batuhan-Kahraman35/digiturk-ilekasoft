@@ -108,15 +108,28 @@ final class SantralTemsilciDurum
     public function anlik(int $kid): array
     {
         $acik = $this->db->fetchOne("
-            SELECT g.SantralTemsilciDurumGecmisi_Durum_ID AS durum_id,
-                   DATEDIFF(SECOND, g.SantralTemsilciDurumGecmisi_Baslangic, GETDATE()) AS sure_sn
+            SELECT g.SantralTemsilciDurumGecmisi_id AS gecmis_id, g.SantralTemsilciDurumGecmisi_Durum_ID AS durum_id,
+                   DATEDIFF(SECOND, g.SantralTemsilciDurumGecmisi_Baslangic, GETDATE()) AS sure_sn,
+                   g.SantralTemsilciDurumGecmisi_Aciklama AS aciklama,
+                   -- liderDegistir açıklaması 'Takım lideri ...' ile başlar (sistem geçişleri de 1 ile yazıldığı için id yetmez)
+                   CASE WHEN g.OlusturanKullanici <> g.SantralTemsilciDurumGecmisi_Kullanici_id
+                             AND g.SantralTemsilciDurumGecmisi_Aciklama LIKE N'Takım lideri %'
+                        THEN LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) END AS degistiren
             FROM dbo.SantralTemsilciDurumGecmisi g
+            LEFT JOIN dbo.Kullanicilar k ON k.kullanici_id = g.OlusturanKullanici
             WHERE g.SantralTemsilciDurumGecmisi_Kullanici_id = ? AND g.SantralTemsilciDurumGecmisi_Bitis IS NULL
         ", [$kid]);
 
         $t = $acik ? $this->tanimId((int)$acik['durum_id']) : null;
+        $durum = $t ? $this->durumOzeti($t, (int)$acik['sure_sn']) : null;
+        if ($durum) {
+            // Durumu başkası (takım lideri) değiştirdiyse telefon penceresi bir kez bildirir (gecmis_id ile)
+            $durum['gecmis_id']  = (int)$acik['gecmis_id'];
+            $durum['degistiren'] = $acik['degistiren'] ?: null;
+            $durum['aciklama']   = $acik['degistiren'] ? $acik['aciklama'] : null;
+        }
         return [
-            'durum' => $t ? $this->durumOzeti($t, (int)$acik['sure_sn']) : null,
+            'durum' => $durum,
             'talep' => $this->sonTalep($kid),
         ];
     }
@@ -130,6 +143,70 @@ final class SantralTemsilciDurum
         ];
     }
 
+    // ─── Takım liderinin temsilci durumunu değiştirmesi ─────────────────────
+
+    /** Lider bu temsilcinin durumunu değiştirebilir mi: admin herkesi, onaycı departman kendi birimini */
+    public function yonetebilirMi(int $liderId, int $liderDepartman, int $temsilciKid): bool
+    {
+        if ($liderId === $temsilciKid) return false;
+        if ($liderDepartman === self::ADMIN_DEPARTMAN) return true;
+        if (!$this->onayciDepartmanMi($liderDepartman)) return false;
+        $b = $this->birim($liderId);
+        return $b !== null && $b === $this->birim($temsilciKid);
+    }
+
+    /** Liderin seçebileceği durumlar: Hazır + elle seçilen (sistem durumları hariç) */
+    public function liderSecenekleri(): array
+    {
+        $liste = [];
+        foreach ($this->tanimlar() as $t) {
+            if ($t['kod'] === 'hazir' || !$t['sistem']) {
+                $liste[] = ['kod' => $t['kod'], 'ad' => $t['ad'], 'renk' => $t['renk'], 'ikon' => $t['ikon']];
+            }
+        }
+        return $liste;
+    }
+
+    /**
+     * Takım lideri temsilcinin durumunu değiştirir (onay gerektiren durumlar dahil; lider onaylamış sayılır).
+     * Görüşmede / Dispo'da / çevrimdışı temsilciye uygulanmaz. Temsilcinin bekleyen talebi iptal edilir.
+     * Temsilciye çan + PWA bildirimi gider; telefon penceresi de bir sonraki nabızda uyarı gösterir.
+     */
+    public function liderDegistir(int $liderId, int $liderDepartman, int $kid, string $kod, ?string $not): array
+    {
+        if (!$this->yonetebilirMi($liderId, $liderDepartman, $kid)) {
+            throw new RuntimeException('Bu temsilcinin durumunu değiştirme yetkiniz yok.');
+        }
+        $t = $this->tanim($kod);
+        if (!$t || ($t['sistem'] && $kod !== 'hazir')) throw new InvalidArgumentException('Bu duruma geçirilemez.');
+
+        $simdiki = $this->anlik($kid)['durum'];
+        if (!$simdiki || $simdiki['kod'] === 'cevrimdisi') throw new InvalidArgumentException('Temsilcinin telefonu kapalı (çevrimdışı).');
+        if (in_array($simdiki['kod'], ['caliyor', 'cagrida', 'dispo'], true)) {
+            throw new InvalidArgumentException('Temsilci şu an görüşmede ya da görüşme sonucu giriyor; bitince tekrar deneyin.');
+        }
+        if ($simdiki['kod'] === $kod) throw new InvalidArgumentException('Temsilci zaten bu durumda.');
+
+        $not = $not !== null && trim($not) !== '' ? mb_substr(trim($not), 0, 200) : null;
+        $lider = $this->adSoyad($liderId);
+        $this->talepIptal($kid); // bekleyen mola talebi anlamını yitirdi
+        $sonuc = $this->gec($kid, $kod, $liderId, 'Takım lideri ' . $lider . ($not ? ': ' . $not : ''));
+
+        try {
+            Bildirim::olustur($this->db, [
+                'kullanici_id' => $kid,
+                'baslik'       => 'Durumunuz değişti: ' . $t['ad'],
+                'govde'        => $lider . ' durumunuzu "' . $t['ad'] . '" yaptı.' . ($not ? ' Not: ' . $not : ''),
+                'url'          => '/admin/telefon',
+                'tip'          => 'uyari',
+                'olusturan'    => $liderId,
+            ]);
+        } catch (Throwable $e) {
+            error_log('[SantralDurum] lider bildirim: ' . $e->getMessage());
+        }
+        return $sonuc;
+    }
+
     /**
      * Duruma geçer: açık satırı kapatır, yenisini açar (tek batch, tek transaction).
      * Aynı durumdaysa yalnız nabız yenilenir.
@@ -140,6 +217,10 @@ final class SantralTemsilciDurum
         if (!$t) throw new InvalidArgumentException('Tanımsız durum: ' . $kod);
 
         $aciklama = $aciklama !== null && trim($aciklama) !== '' ? mb_substr(trim($aciklama), 0, 250) : null;
+        $onceki = $this->db->fetchOne("
+            SELECT SantralTemsilciDurumGecmisi_Durum_ID AS id FROM dbo.SantralTemsilciDurumGecmisi
+            WHERE SantralTemsilciDurumGecmisi_Kullanici_id = ? AND SantralTemsilciDurumGecmisi_Bitis IS NULL
+        ", [$kid]);
         $this->db->query("
             SET XACT_ABORT ON;
             BEGIN TRAN;
@@ -161,6 +242,15 @@ final class SantralTemsilciDurum
             END
             COMMIT;
         ", [$kid, $t['id'], $talepId, $islemYapan, $kid, $islemYapan, $kid, $kid, $t['id'], $aciklama, $talepId, $islemYapan]);
+
+        // ACD: "kuyrukta beklet" değeri değiştiyse santral kuyruklarında duraklat / aç
+        // (durumu hiç açılmamış temsilci bekletilmiş sayılır)
+        $oncekiT = $onceki ? $this->tanimId((int)$onceki['id']) : null;
+        $oncekiBeklet = $oncekiT ? $oncekiT['kuyruk_beklet'] : true;
+        if ($oncekiBeklet !== $t['kuyruk_beklet']) {
+            require_once __DIR__ . '/SantralGelenGrupServisi.php';
+            (new SantralGelenGrupServisi($this->db))->duraklat($kid, $t['kuyruk_beklet'], $t['kod']);
+        }
 
         return $this->anlik($kid);
     }
