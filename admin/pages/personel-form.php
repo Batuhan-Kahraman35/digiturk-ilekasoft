@@ -13,6 +13,7 @@
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/GorunurlukYetki.php';
+require_once __DIR__ . '/../includes/SantralDahiliServisi.php';
 requireAuth();
 
 $user = Auth::user();
@@ -305,7 +306,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'kullanici_olusturan_id' => $user['kullanici_id']
                 ]);
                 
-                echo json_encode(['success' => true, 'message' => 'Personel başarıyla eklendi', 'id' => $newid]);
+                $santral = (new SantralDahiliServisi($db))->senkron((int)$newid, (int)$user['kullanici_id']);
+                echo json_encode([
+                    'success' => true,
+                    'message' => 'Personel başarıyla eklendi' . ($santral['success'] ? '' : ' (santral dahilisi açılamadı, sonra tekrar denenecek)'),
+                    'id'      => $newid,
+                    'santral' => $santral,
+                ]);
                 
             } else {
                 // GÜNCELLEME
@@ -363,11 +370,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 $db->update('kullanicilar', $updateData, ['kullanici_id' => $id]);
                 
-                echo json_encode(['success' => true, 'message' => 'Personel başarıyla güncellendi']);
+                $santral = (new SantralDahiliServisi($db))->senkron($id, (int)$user['kullanici_id']);
+                echo json_encode([
+                    'success' => true,
+                    'message' => 'Personel başarıyla güncellendi' . ($santral['success'] ? '' : ' (santral senkronu başarısız, sonra tekrar denenecek)'),
+                    'santral' => $santral,
+                ]);
             }
             exit;
         }
-        
+
+        // Santral dahilisi: elle senkron / şifre yenileme
+        if ($action === 'santral_senkron' || $action === 'santral_sifre_yenile') {
+            if (!$pagePermissions['can_edit']) {
+                throw new Exception('Düzenleme yetkiniz bulunmamaktadır.');
+            }
+            $id = intval($_POST['id'] ?? 0);
+            if ($id <= 0) {
+                throw new Exception('Personel seçilmedi.');
+            }
+            if (($birimKisitli || $kendiKisitli) && !kayitKapsamdaMi($db, $id, $birimKisitli, $izinliBirimler, $kendiKisitli, $kullaniciId)) {
+                throw new Exception('Bu kaydı düzenleme yetkiniz yok.');
+            }
+            $santral = (new SantralDahiliServisi($db))->senkron($id, (int)$user['kullanici_id'], $action === 'santral_sifre_yenile');
+            echo json_encode($santral);
+            exit;
+        }
+
 
         throw new Exception('Geçersiz işlem');
         
@@ -605,7 +634,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                 </div>
                                 
-                                <?php if ($editMode && $kullanici): ?>
+                                <?php if ($editMode && $kullanici):
+                                    $santralServis = new SantralDahiliServisi($db);
+                                    $santralKayit  = $santralServis->kayit($kullaniciid);
+                                    $santralDahili = $santralKayit['SantralDahilileri_DahiliNo'] ?? $santralServis->dahiliNo($kullaniciid);
+                                ?>
+                                <!-- Santral Dahilisi -->
+                                <div class="card card-info card-outline mb-3">
+                                    <div class="card-header">
+                                        <h3 class="card-title"><i class="bi bi-headset"></i> Santral Dahilisi</h3>
+                                    </div>
+                                    <div class="card-body">
+                                        <div class="d-flex align-items-center mb-2">
+                                            <span class="fs-4 fw-bold me-2"><?= htmlspecialchars($santralDahili) ?></span>
+                                            <?php if (!$santralKayit): ?>
+                                                <span class="badge text-bg-secondary">Henüz açılmadı</span>
+                                            <?php elseif (!empty($santralKayit['SantralDahilileri_SenkHata'])): ?>
+                                                <span class="badge text-bg-danger">Senkron hatası</span>
+                                            <?php elseif ((int)$santralKayit['Durum'] === 1): ?>
+                                                <span class="badge text-bg-success">Aktif</span>
+                                            <?php else: ?>
+                                                <span class="badge text-bg-secondary">Kapalı</span>
+                                            <?php endif; ?>
+                                        </div>
+                                        <small class="text-muted d-block">
+                                            Son senkron:
+                                            <?= !empty($santralKayit['SantralDahilileri_SonSenkTarihi'])
+                                                ? htmlspecialchars(date('d.m.Y H:i', strtotime($santralKayit['SantralDahilileri_SonSenkTarihi'] instanceof DateTime
+                                                    ? $santralKayit['SantralDahilileri_SonSenkTarihi']->format('Y-m-d H:i:s')
+                                                    : (string)$santralKayit['SantralDahilileri_SonSenkTarihi'])))
+                                                : '—' ?>
+                                        </small>
+                                        <?php if (!empty($santralKayit['SantralDahilileri_SenkHata'])): ?>
+                                            <div class="alert alert-danger py-1 px-2 mt-2 mb-0 small"><?= htmlspecialchars($santralKayit['SantralDahilileri_SenkHata']) ?></div>
+                                        <?php endif; ?>
+                                        <div class="form-text mt-2">Dahili personel kaydedildiğinde otomatik açılır; SIP şifresi her panel girişinde yenilenir.</div>
+                                        <?php if ($pagePermissions['can_edit']): ?>
+                                        <div class="d-flex gap-2 mt-2">
+                                            <button type="button" class="btn btn-sm btn-outline-primary btn-santral" data-islem="santral_senkron">
+                                                <i class="bi bi-arrow-repeat"></i> Senkronize Et
+                                            </button>
+                                            <button type="button" class="btn btn-sm btn-outline-warning btn-santral" data-islem="santral_sifre_yenile">
+                                                <i class="bi bi-key"></i> Şifreyi Yenile
+                                            </button>
+                                        </div>
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+
                                 <!-- Kayıt Bilgileri -->
                                 <div class="card card-secondary card-outline mb-3">
                                     <div class="card-header">
@@ -786,6 +862,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             });
         }
+
+        // Santral dahilisi: senkron / şifre yenileme
+        $(document).on('click', '.btn-santral', function () {
+            const $btn = $(this);
+            const islem = $btn.data('islem');
+            const calistir = function () {
+                $btn.prop('disabled', true);
+                $.post('', { action: islem, id: $('#kullanici_id').val() }, function (r) {
+                    if (r.success) {
+                        showSuccess('Santral', r.message);
+                        setTimeout(function () { location.reload(); }, 1200);
+                    } else {
+                        showError('Santral', r.message);
+                        $btn.prop('disabled', false);
+                    }
+                }, 'json').fail(function () {
+                    showError('Santral', 'Sunucuya bağlanılamadı.');
+                    $btn.prop('disabled', false);
+                });
+            };
+            if (islem === 'santral_sifre_yenile') {
+                Swal.fire({
+                    title: 'Şifre yenilensin mi?',
+                    text: 'Personelin açık telefon bağlantısı düşer; panele yeniden giriş yaptığında otomatik bağlanır.',
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonText: 'Yenile',
+                    cancelButtonText: 'Vazgeç'
+                }).then(function (s) { if (s.isConfirmed) calistir(); });
+            } else {
+                calistir();
+            }
+        });
 
 
     </script>

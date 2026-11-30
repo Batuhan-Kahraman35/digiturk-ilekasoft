@@ -92,7 +92,16 @@ class Auth {
         $_SESSION['logged_in'] = true;
         $_SESSION['login_time'] = time();
         $_SESSION['sifre_degistirmeli'] = $user['kullanici_sifre_degistirmeli'] ?? 0;
-        
+
+        // Santral dahilisi: her girişte SIP şifresi yenilenir (yoksa dahili açılır).
+        // Santral erişilemezse giriş engellenmez; hata SantralDahilileri'ne yazılır.
+        try {
+            require_once __DIR__ . '/includes/SantralDahiliServisi.php';
+            (new SantralDahiliServisi($this->db))->girisSifreYenile((int)$user['kullanici_id']);
+        } catch (Throwable $e) {
+            error_log('[SantralDahili] giris: ' . $e->getMessage());
+        }
+
         // Log kaydı
         $this->logActivity($user['kullanici_id'], 'Başarılı giriş');
         

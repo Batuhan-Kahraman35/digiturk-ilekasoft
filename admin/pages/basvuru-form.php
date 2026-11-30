@@ -7,6 +7,7 @@
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/BasvuruLogHelper.php';
+require_once __DIR__ . '/../includes/BasvuruIletisim.php';
 require_once __DIR__ . '/../includes/AdresYanitHelper.php';
 require_once __DIR__ . '/../includes/KaraListeHelper.php';
 requireAuth();
@@ -387,134 +388,6 @@ function basvuruBirimPersoneli($db, $basvuru): ?string {
 }
 
 // =====================================================================
-// İLETİŞİM GEÇMİŞİ (BasvuruIletisimGecmisi) — her temas ayrı kayıt, üzerine yazılmaz
-// =====================================================================
-/**
- * Departmanın seçebildiği aktif iletişim durumları.
- * Durum için BasvuruIletisimDurumDepartmanlari kaydı yoksa herkese açıktır; admin hepsini görür.
- * $durumId verilirse yalnız o durumu döner (sunucu tarafı yetki kontrolü için).
- */
-function iletisimDurumlariSecilebilir($db, int $departmanId, bool $admin, int $durumId = 0): array {
-    $params = [];
-    $sql = "SELECT d.BasvuruIletisimDurum_id AS id, d.BasvuruIletisimDurum_Mesaj AS ad,
-                   d.BasvuruIletisimDurum_Renk AS renk, CAST(d.BasvuruIletisimDurum_TarihSecilir AS INT) AS tarih
-            FROM BasvuruIletisimDurum d
-            WHERE d.Durum = 1";
-    if (!$admin) {
-        $sql .= " AND (NOT EXISTS (SELECT 1 FROM BasvuruIletisimDurumDepartmanlari x
-                                   WHERE x.BasvuruIletisimDurumDepartmanlari_IletisimDurum_id = d.BasvuruIletisimDurum_id AND x.Durum = 1)
-                    OR EXISTS (SELECT 1 FROM BasvuruIletisimDurumDepartmanlari x
-                               WHERE x.BasvuruIletisimDurumDepartmanlari_IletisimDurum_id = d.BasvuruIletisimDurum_id AND x.Durum = 1
-                                 AND x.BasvuruIletisimDurumDepartmanlari_Departman_id = ?))";
-        $params[] = $departmanId;
-    }
-    if ($durumId > 0) { $sql .= " AND d.BasvuruIletisimDurum_id = ?"; $params[] = $durumId; }
-    return $db->fetchAll($sql . " ORDER BY d.BasvuruIletisimDurum_Mesaj", $params);
-}
-
-/** datetime-local değeri (Y-m-d\TH:i) → 'Y-m-d H:i:s'; geçersizse null */
-function iletisimRandevuTarihi(string $deger): ?string {
-    $dt = DateTime::createFromFormat('Y-m-d\TH:i', trim($deger));
-    return ($dt && $dt->format('Y-m-d\TH:i') === trim($deger)) ? $dt->format('Y-m-d H:i:00') : null;
-}
-
-/**
- * İletişim geçmişi satırları. 'duzenle' = bu kullanıcı kaydı düzenleyebilir mi:
- * admin her zaman; diğerleri yalnız kaydın durumunun "Değiştirebilen Departmanlar"
- * listesinde (BasvuruIletisimDurumDegistirenDepartmanlari) departmanı varsa ya da durumda "Kendisi"
- * (BasvuruIletisimDurum_KendisiDegistirir) açıksa ve kaydı bu kullanıcı yazdıysa. Liste boşsa yalnız admin.
- * $gecmisId verilirse yalnız o kayıt döner (sunucu tarafı yetki kontrolü için).
- */
-function iletisimGecmisiGetir($db, int $basvuruId, int $departmanId = 0, bool $admin = false, int $kullaniciId = 0, int $gecmisId = 0): array {
-    if ($basvuruId <= 0) return [];
-    $params = [$admin ? 1 : 0, $kullaniciId, $departmanId, $basvuruId];
-    $ek = '';
-    if ($gecmisId > 0) { $ek = ' AND g.BasvuruIletisimGecmisi_id = ?'; $params[] = $gecmisId; }
-    return $db->fetchAll("
-        SELECT g.BasvuruIletisimGecmisi_id AS id,
-               g.BasvuruIletisimGecmisi_IletisimDurum_ID AS durum_id,
-               g.BasvuruIletisimGecmisi_Not AS notu,
-               d.BasvuruIletisimDurum_Mesaj AS durum,
-               d.BasvuruIletisimDurum_Renk AS renk,
-               CAST(ISNULL(d.BasvuruIletisimDurum_TarihSecilir, 0) AS INT) AS durum_tarih,
-               CASE WHEN g.BasvuruIletisimGecmisi_RandevuTarihi IS NULL THEN NULL ELSE
-                    CONVERT(VARCHAR(10), g.BasvuruIletisimGecmisi_RandevuTarihi, 104) + ' ' + CONVERT(VARCHAR(5), g.BasvuruIletisimGecmisi_RandevuTarihi, 108) END AS randevu,
-               LEFT(CONVERT(VARCHAR(19), g.BasvuruIletisimGecmisi_RandevuTarihi, 126), 16) AS randevu_ham,
-               CONVERT(VARCHAR(10), g.OlusturmaTarihi, 104) + ' ' + CONVERT(VARCHAR(5), g.OlusturmaTarihi, 108) AS tarih,
-               LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS kullanici,
-               CASE WHEN g.GuncellemeTarihi IS NULL THEN NULL ELSE
-                    CONVERT(VARCHAR(10), g.GuncellemeTarihi, 104) + ' ' + CONVERT(VARCHAR(5), g.GuncellemeTarihi, 108) END AS duzenleme_tarih,
-               LTRIM(RTRIM(CONCAT(gk.kullanici_ad, ' ', gk.kullanici_soyad))) AS duzenleyen,
-               CASE WHEN ? = 1 THEN 1
-                    WHEN d.BasvuruIletisimDurum_KendisiDegistirir = 1 AND g.OlusturanKullanici = ? THEN 1
-                    WHEN EXISTS (SELECT 1 FROM BasvuruIletisimDurumDegistirenDepartmanlari x
-                                 WHERE x.BasvuruIletisimDurumDegistirenDepartmanlari_IletisimDurum_id = g.BasvuruIletisimGecmisi_IletisimDurum_ID
-                                   AND x.BasvuruIletisimDurumDegistirenDepartmanlari_Departman_id = ? AND x.Durum = 1) THEN 1
-                    ELSE 0 END AS duzenle
-        FROM BasvuruIletisimGecmisi g
-        LEFT JOIN BasvuruIletisimDurum d ON d.BasvuruIletisimDurum_id = g.BasvuruIletisimGecmisi_IletisimDurum_ID
-        LEFT JOIN kullanicilar k         ON k.kullanici_id = g.OlusturanKullanici
-        LEFT JOIN kullanicilar gk        ON gk.kullanici_id = g.GuncelleyenKullanici
-        WHERE g.BasvuruIletisimGecmisi_Basvuru_id = ? AND g.Durum = 1$ek
-        ORDER BY g.OlusturmaTarihi DESC, g.BasvuruIletisimGecmisi_id DESC
-    ", $params);
-}
-
-function iletisimGecmisiHtml(array $rows): string {
-    if (!$rows) return '<div class="text-muted small py-2">Henüz iletişim kaydı yok.</div>';
-    $e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
-    $h = '<ul class="list-group list-group-flush">';
-    foreach ($rows as $r) {
-        $duzenleBtn = (int)$r['duzenle'] === 1
-            ? ' <button type="button" class="btn btn-link btn-sm p-0 ms-1 ig-duzenle" title="Düzenle"'
-              . ' data-id="' . (int)$r['id'] . '" data-durum="' . (int)$r['durum_id'] . '"'
-              . ' data-durum-ad="' . $e($r['durum']) . '" data-durum-tarih="' . (int)$r['durum_tarih'] . '"'
-              . ' data-randevu="' . $e($r['randevu_ham']) . '"'
-              . ' data-not="' . $e($r['notu']) . '"><i class="bi bi-pencil-square"></i></button>'
-            : '';
-        $h .= '<li class="list-group-item px-0 py-2">'
-            . '<div class="d-flex justify-content-between align-items-start gap-2">'
-            . '<div>'
-            . ($r['durum'] ? (preg_match('/^#[0-9A-Fa-f]{6}$/', (string)($r['renk'] ?? ''))
-                    ? '<span class="badge" style="background:' . $r['renk'] . '">' . $e($r['durum']) . '</span>'
-                    : '<span class="badge bg-primary">' . $e($r['durum']) . '</span>') : '')
-            . (!empty($r['randevu']) ? ' <span class="badge bg-warning text-dark"><i class="bi bi-calendar-event"></i> ' . $e($r['randevu']) . '</span>' : '')
-            . '</div>'
-            . '<small class="text-muted text-nowrap"><i class="bi bi-person"></i> ' . $e($r['kullanici'] ?: '—')
-            . ' · <i class="bi bi-clock"></i> ' . $e($r['tarih']) . $duzenleBtn . '</small>'
-            . '</div>'
-            . ($r['notu'] !== null && $r['notu'] !== '' ? '<div class="mt-1" style="white-space:pre-line">' . $e($r['notu']) . '</div>' : '')
-            . (!empty($r['duzenleme_tarih'])
-                ? '<div class="small text-muted fst-italic mt-1"><i class="bi bi-pencil"></i> Düzenlendi: ' . $e($r['duzenleyen'] ?: '—') . ' · ' . $e($r['duzenleme_tarih']) . '</div>'
-                : '')
-            . '</li>';
-    }
-    return $h . '</ul>';
-}
-
-/**
- * Başvurunun son iletişim durumunu geçmişteki en yeni durumlu kayda eşitler (düzenleme sonrası).
- * Değişiklik varsa Basvurular güncellenir ve BasvuruLog'a yazılır.
- */
-function iletisimSonDurumEsitle($db, int $basvuruId, int $kullaniciId): void {
-    $son = $db->fetchOne("
-        SELECT TOP 1 BasvuruIletisimGecmisi_IletisimDurum_ID AS durum_id FROM BasvuruIletisimGecmisi
-        WHERE BasvuruIletisimGecmisi_Basvuru_id = ? AND Durum = 1 AND BasvuruIletisimGecmisi_IletisimDurum_ID IS NOT NULL
-        ORDER BY OlusturmaTarihi DESC, BasvuruIletisimGecmisi_id DESC
-    ", [$basvuruId]);
-    $yeni = $son ? (int)$son['durum_id'] : null;
-    $oncesi = $db->fetchOne("SELECT * FROM Basvurular WHERE Basvurular_id = ?", [$basvuruId]);
-    if (!$oncesi || (isset($oncesi['Basvurular_IletisimDurum_ID']) ? (int)$oncesi['Basvurular_IletisimDurum_ID'] : null) === $yeni) return;
-    $db->update('Basvurular', [
-        'Basvurular_IletisimDurum_ID' => $yeni,
-        'GuncelleyenKullanici'        => $kullaniciId,
-        'GuncellemeTarihi'            => date('Y-m-d H:i:s'),
-    ], ['Basvurular_id' => $basvuruId]);
-    $sonrasi = $db->fetchOne("SELECT * FROM Basvurular WHERE Basvurular_id = ?", [$basvuruId]);
-    basvuruLogKaydet($db, $basvuruId, 'GUNCELLE', $oncesi, $sonrasi, $kullaniciId, 'İletişim geçmişi kaydı düzenlendi');
-}
-
-// =====================================================================
 // AJAX İŞLEMLERİ (kaydet + BBK adres proxy + şehre göre kampanya)
 // =====================================================================
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -782,32 +655,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            $simdi = date('Y-m-d H:i:s');
-            $db->insert('BasvuruIletisimGecmisi', [
-                'BasvuruIletisimGecmisi_Basvuru_id'       => $kayitId,
-                'BasvuruIletisimGecmisi_IletisimDurum_ID' => $durumId > 0 ? $durumId : null,
-                'BasvuruIletisimGecmisi_Not'              => $notu !== '' ? $notu : null,
-                'BasvuruIletisimGecmisi_RandevuTarihi'    => $randevu,
-                'OlusturanKullanici'                      => $user['kullanici_id'],
-                'OlusturmaTarihi'                         => $simdi,
-                'Durum'                                   => 1,
-            ]);
-
-            if ($durumId > 0) {
-                $logOncesi = $db->fetchOne("SELECT * FROM Basvurular WHERE Basvurular_id = ?", [$kayitId]);
-                $db->update('Basvurular', [
-                    'Basvurular_IletisimDurum_ID' => $durumId,
-                    'GuncelleyenKullanici'        => $user['kullanici_id'],
-                    'GuncellemeTarihi'            => $simdi,
-                ], ['Basvurular_id' => $kayitId]);
-                $logSonrasi = $db->fetchOne("SELECT * FROM Basvurular WHERE Basvurular_id = ?", [$kayitId]);
-                basvuruLogKaydet($db, $kayitId, 'GUNCELLE', $logOncesi, $logSonrasi, $user['kullanici_id'], 'İletişim geçmişine kayıt eklendi');
-            }
+            iletisimKaydiYaz($db, $kayitId, $durumId > 0 ? $durumId : null, $notu, $randevu, (int)$user['kullanici_id'], 'İletişim geçmişine kayıt eklendi');
 
             echo json_encode([
                 'success' => true,
                 'message' => 'İletişim kaydı eklendi',
-                'html'    => iletisimGecmisiHtml(iletisimGecmisiGetir($db, $kayitId, (int)($user['departman_id'] ?? 0), $alanAdmin, (int)$user['kullanici_id'])),
+                'html'    => iletisimCizelgeHtml($db, $kayitId, (int)($user['departman_id'] ?? 0), $alanAdmin, (int)$user['kullanici_id']),
             ]);
             exit;
         }
@@ -868,7 +721,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             echo json_encode([
                 'success'  => true,
                 'message'  => 'İletişim kaydı güncellendi',
-                'html'     => iletisimGecmisiHtml(iletisimGecmisiGetir($db, $kayitId, $depId, $alanAdmin, (int)$user['kullanici_id'])),
+                'html'     => iletisimCizelgeHtml($db, $kayitId, $depId, $alanAdmin, (int)$user['kullanici_id']),
                 'sonDurum' => $sonAd,
             ]);
             exit;
@@ -1375,7 +1228,11 @@ $yetkiDepartmanlar = $alanAdmin
                                 <?php if ($alanGor('phoneNumber')): ?>
                                 <div class="col-4 col-md-3 col-lg-2">
                                     <label class="form-label">Telefon No<?= $alanIco('phoneNumber') ?> <span id="mukerrerBadge" class="badge bg-danger d-none"></span></label>
-                                    <input type="text" class="form-control mono" name="phoneNumber" id="phoneNumber" maxlength="10" inputmode="numeric" placeholder="5550000000" value="<?= htmlspecialchars(val($basvuru, 'phoneNumber')) ?>" <?= $alanRo('phoneNumber') ?>>
+                                    <div class="input-group">
+                                        <input type="text" class="form-control mono" name="phoneNumber" id="phoneNumber" maxlength="10" inputmode="numeric" placeholder="5550000000" value="<?= htmlspecialchars(val($basvuru, 'phoneNumber')) ?>" <?= $alanRo('phoneNumber') ?>>
+                                        <!-- Tıkla-ara (panel telefonu); santralAra() yoksa JS gizler -->
+                                        <button type="button" class="btn btn-outline-success" id="btnSantralAra" title="Ara"><i class="bi bi-telephone-outbound"></i></button>
+                                    </div>
                                 </div>
                                 <?php endif; ?>
 
@@ -1484,7 +1341,7 @@ $yetkiDepartmanlar = $alanAdmin
                                     <div class="small mb-1">Son durum: <span class="badge bg-secondary" id="igSonDurum"><?= $igSonDurum !== '' ? htmlspecialchars($igSonDurum) : '—' ?></span></div>
                                     <?php endif; ?>
                                     <div id="iletisimGecmisi" class="border rounded px-2" style="max-height:320px;overflow-y:auto">
-                                        <?= iletisimGecmisiHtml(iletisimGecmisiGetir($db, $id, (int)($user['departman_id'] ?? 0), $alanAdmin, (int)$user['kullanici_id'])) ?>
+                                        <?= iletisimCizelgeHtml($db, $id, (int)($user['departman_id'] ?? 0), $alanAdmin, (int)$user['kullanici_id']) ?>
                                     </div>
                                 </div>
                                 <?php endif; ?>
@@ -1775,6 +1632,10 @@ $yetkiDepartmanlar = $alanAdmin
             }).done(function (r) {
                 if (!r || !r.success) { $b.addClass('d-none').text(''); return; }
 
+                // Kara listedeki numara aranamaz
+                $('#btnSantralAra').prop('disabled', !!r.karaListe)
+                    .attr('title', r.karaListe ? 'Kara listede, aranamaz' : 'Ara');
+
                 // Kara liste uyarısı mükerrer uyarısının önüne geçer — kayıt zaten reddedilecek
                 if (r.karaListe) {
                     const not = r.karaListe.aciklama ? ' — ' + r.karaListe.aciklama : '';
@@ -1796,6 +1657,40 @@ $yetkiDepartmanlar = $alanAdmin
             });
         });
         mukerrerKontrol(); // açılışta kontrol et (düzenleme modunda mevcut numara)
+
+        // Tıkla-ara: formdaki ülke + alan + numara ile panel telefonundan ara
+        if (typeof window.santralAra !== 'function') {
+            $('#btnSantralAra').remove(); // telefon yok (ör. başka kullanıcı olarak giriş)
+        } else {
+            $('#btnSantralAra').on('click', function () {
+                const tel = ['phoneCountryNumber', 'phoneAreaNumber', 'phoneNumber']
+                    .map(function (i) { return ($('#' + i).val() || '').replace(/\D/g, ''); }).join('');
+                if (tel.length < 10) { showToast('Aranacak geçerli bir telefon numarası yok', 'warning'); return; }
+                // Kayıtlı başvuruda arama sonucu İletişim Geçmişi'ne bağlanır
+                window.santralAra(tel, kayitId > 0 ? { basvuruId: kayitId } : {});
+            });
+        }
+
+        // Telefon penceresi bu başvuruya iletişim kaydı yazınca listeyi yenile
+        if (kayitId > 0 && 'BroadcastChannel' in window) {
+            new BroadcastChannel('santral-telefon').addEventListener('message', function (e) {
+                const m = e.data || {};
+                if (m.tip === 'iletisim' && Number(m.basvuruId) === kayitId && m.html) {
+                    $('#iletisimGecmisi').html(m.html).scrollTop(0);
+                }
+            });
+        }
+
+        // Çağrı ses kaydı: ▶ Kayıt → oynatıcı (api yetki kontrolü yapıp santralin süreli imzalı bağlantısına yönlendirir)
+        $(document).on('click', '.santral-kayit-oynat', function () {
+            const $b = $(this);
+            const $ses = $('<audio controls autoplay preload="none" class="d-block mt-1" style="height:32px;max-width:100%"></audio>')
+                .attr('src', '/admin/api/santral-kayit.php?id=' + encodeURIComponent($b.data('cagri')));
+            $ses.on('error', function () {
+                $(this).replaceWith('<span class="small text-danger ms-1"><i class="bi bi-exclamation-circle"></i> Kayıt açılamadı (boş, süresi dolmuş ya da yetki yok)</span>');
+            });
+            $b.replaceWith($ses);
+        });
 
         // Süreç alanları — boşluksuz (sadece rakam)
         ['MusteriNo', 'TalepKayitNo', 'MemoID'].forEach(function (idv) {

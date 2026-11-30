@@ -190,7 +190,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
 
             case 'list':
-                $search   = trim($_POST['search']    ?? '');
+                $search   = trim((string)($_POST['f_search'] ?? ''));
                 $durum    = $_POST['durum']           ?? '';
                 $kanalTip = $_POST['kanal_tipi']      ?? '';
                 $tBas     = $_POST['tarih_bas']       ?? '';
@@ -208,10 +208,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 if ($search !== '') {
-                    $where[] = "((ISNULL(b.Isim,'')+' '+ISNULL(b.Soyisim,'')) LIKE ?
-                        OR (ISNULL(b.phoneCountryNumber,'')+ISNULL(b.phoneAreaNumber,'')+ISNULL(b.phoneNumber,'')) LIKE ?)";
-                    $params[] = "%$search%";
-                    $params[] = "%" . preg_replace('/\D/', '', $search) . "%";
+                    $rakam = preg_replace('/\D/', '', $search);
+                    if ($rakam !== '') {
+                        $where[] = "((ISNULL(b.Isim,'')+' '+ISNULL(b.Soyisim,'')) LIKE ?
+                            OR (ISNULL(b.phoneCountryNumber,'')+ISNULL(b.phoneAreaNumber,'')+ISNULL(b.phoneNumber,'')) LIKE ?)";
+                        $params[] = "%$search%";
+                        $params[] = "%$rakam%";
+                    } else {
+                        // Rakam yoksa GSM koşulu '%%' olup her satırı eşleştirmesin
+                        $where[] = "(ISNULL(b.Isim,'')+' '+ISNULL(b.Soyisim,'')) LIKE ?";
+                        $params[] = "%$search%";
+                    }
                 }
                 if ($durum !== '')    { $where[] = "b.Basvurular_OtpDurum = ?";        $params[] = $durum; }
                 if ($kanalTip !== '') { $where[] = "b.Basvurular_OtpKanalTipi_id = ?";  $params[] = (int)$kanalTip; }
@@ -234,7 +241,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $whereClause = implode(" AND ", $where);
+
+                // Sayımlar: JOIN'siz, yalnız Basvurular
+                $temelWhere  = "b.Basvurular_OtpGonderimTarihi IS NOT NULL" . ($birimKisitli ? " AND ($birimWhereSql)" : "");
+                $temelParams = $birimKisitli ? $birimWhereParams : [];
+                $recordsTotal    = (int)($db->fetchOne("SELECT COUNT(*) c FROM Basvurular b WHERE $temelWhere", $temelParams)['c'] ?? 0);
+                $recordsFiltered = (int)($db->fetchOne("SELECT COUNT(*) c FROM Basvurular b WHERE $whereClause", $params)['c'] ?? 0);
+
+                // Sıralama: kolon index → ifade whitelist
+                $siraKolonlari = [
+                    0 => $birimAdiExpr,
+                    1 => "(ISNULL(b.Isim,'')+' '+ISNULL(b.Soyisim,''))",
+                    2 => "(ISNULL(b.phoneCountryNumber,'')+ISNULL(b.phoneAreaNumber,'')+ISNULL(b.phoneNumber,''))",
+                    3 => "(SELECT t2.EntegrasyonKanalTipleri_Ad FROM EntegrasyonKanalTipleri t2 WHERE t2.EntegrasyonKanalTipleri_id = b.Basvurular_OtpKanalTipi_id)",
+                    4 => "b.Basvurular_OtpDurum",
+                    5 => "b.Basvurular_OtpGonderimTarihi",
+                    6 => "b.Basvurular_OtpOnayTarihi",
+                    7 => "b.Basvurular_OtpSonMesaj",
+                ];
+                $siraIdx = (int)($_POST['order'][0]['column'] ?? 5);
+                $siraKol = $siraKolonlari[$siraIdx] ?? $siraKolonlari[5];
+                $siraYon = strtolower($_POST['order'][0]['dir'] ?? 'desc') === 'asc' ? 'ASC' : 'DESC';
+
+                $start  = max(0, (int)($_POST['start'] ?? 0));
+                $length = (int)($_POST['length'] ?? 25);
+                if ($length <= 0 || $length > 500) $length = 25;
+
+                // 1) Ucuz CTE: filtre + sıralama + sayfa ID'leri  2) Ağır birim çözümü yalnız bu N satıra
                 $rows = $db->fetchAll("
+                    WITH Sayfa AS (
+                        SELECT b.Basvurular_id, ROW_NUMBER() OVER (ORDER BY $siraKol $siraYon, b.Basvurular_id $siraYon) AS Sira
+                        FROM Basvurular b
+                        WHERE $whereClause
+                        ORDER BY $siraKol $siraYon, b.Basvurular_id $siraYon
+                        OFFSET $start ROWS FETCH NEXT $length ROWS ONLY
+                    )
                     SELECT
                         b.Basvurular_id,
                         $birimAdiExpr AS BirimAdi,
@@ -246,12 +287,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         b.Basvurular_OtpSonMesaj AS SonMesaj,
                         b.Basvurular_OtpKanalTipi_id AS KanalTipiId,
                         t.EntegrasyonKanalTipleri_Ad AS KanalTipiAd
-                    FROM Basvurular b
+                    FROM Sayfa s
+                    INNER JOIN Basvurular b ON b.Basvurular_id = s.Basvurular_id
                     LEFT JOIN EntegrasyonKanalTipleri t ON b.Basvurular_OtpKanalTipi_id = t.EntegrasyonKanalTipleri_id
-                    WHERE $whereClause
-                    ORDER BY b.Basvurular_OtpGonderimTarihi DESC
+                    ORDER BY s.Sira
                 ", $params);
-                echo json_encode(['success' => true, 'data' => $rows]);
+
+                echo json_encode([
+                    'draw'            => (int)($_POST['draw'] ?? 0),
+                    'recordsTotal'    => $recordsTotal,
+                    'recordsFiltered' => $recordsFiltered,
+                    'data'            => $rows,
+                ]);
                 break;
 
             case 'toplu_gonder':
@@ -722,28 +769,7 @@ function loadStats() {
 }
 
 function loadTable() {
-    $.post('', Object.assign({ action: 'list' }, currentFilters), function (r) {
-        dataTable.clear();
-        if (r.success && r.data.length) {
-            const rows = r.data.map(function (x) {
-                const sorgulaBtn = `<button class="btn btn-sm btn-outline-info" onclick="sorgula(${x.Basvurular_id})" title="Durum Sorgula"><i class="bi bi-arrow-repeat"></i></button>`;
-                const mesaj = x.SonMesaj ? `<span title="${esc(x.SonMesaj)}">${esc(String(x.SonMesaj).substring(0,24))}</span>` : '-';
-                return [
-                    esc(x.BirimAdi) || '-',
-                    esc(x.AdSoyad) || '-',
-                    esc(x.Gsm) || '-',
-                    esc(x.KanalTipiAd) || '-',
-                    durumBadge(x.Durum),
-                    fmtDT(x.GonderimTarihi),
-                    fmtDT(x.OnayTarihi),
-                    mesaj,
-                    sorgulaBtn
-                ];
-            });
-            dataTable.rows.add(rows);
-        }
-        dataTable.draw();
-    }, 'json');
+    dataTable.ajax.reload(null, false);
 }
 
 function sorgula(id) {
@@ -760,10 +786,30 @@ $(document).ready(function () {
 
     dataTable = $('#otpTable').DataTable({
         language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
+        processing: true,
+        serverSide: true,
+        dom: 'lrtip',
+        ajax: {
+            url: '',
+            type: 'POST',
+            data: function (d) { return Object.assign(d, { action: 'list' }, currentFilters); },
+            error: function () { bildirim('error', 'Liste yüklenemedi'); }
+        },
         order: [[5, 'desc']],
-        columnDefs: [{ orderable: false, targets: [8] }],
+        columns: [
+            { data: 'BirimAdi',       render: d => esc(d) || '-' },
+            { data: 'AdSoyad',        render: d => esc(d) || '-' },
+            { data: 'Gsm',            render: d => esc(d) || '-' },
+            { data: 'KanalTipiAd',    render: d => esc(d) || '-' },
+            { data: 'Durum',          render: d => durumBadge(d) },
+            { data: 'GonderimTarihi', render: d => fmtDT(d) },
+            { data: 'OnayTarihi',     render: d => fmtDT(d) },
+            { data: 'SonMesaj',       render: d => d ? `<span title="${esc(d)}">${esc(String(d).substring(0,24))}</span>` : '-' },
+            { data: 'Basvurular_id',  orderable: false,
+              render: id => `<button class="btn btn-sm btn-outline-info" onclick="sorgula(${parseInt(id, 10)})" title="Durum Sorgula"><i class="bi bi-arrow-repeat"></i></button>` }
+        ],
         pageLength: 25,
-        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'Tümü']]
+        lengthMenu: [10, 25, 50, 100]
     });
 
     // NOT: Filtre .form-select'leri custom.js otomatik Select2 yapıyor — elle init YOK.
@@ -772,20 +818,20 @@ $(document).ready(function () {
     $('#filterForm').on('submit', function (e) {
         e.preventDefault();
         currentFilters = {
-            search:     $('#filter_search').val(),
+            f_search:   $('#filter_search').val(),
             f_birim:    $('#filter_birim').val(),
             durum:      $('#filter_durum').val(),
             kanal_tipi: $('#filter_kanal_tipi').val(),
             tarih_bas:  $('#filter_tarih_bas').val(),
             tarih_bit:  $('#filter_tarih_bit').val()
         };
-        loadTable();
+        dataTable.ajax.reload();
     });
     $('#clearFilters').on('click', function () {
         $('#filter_search,#filter_tarih_bas,#filter_tarih_bit').val('');
         $('#filter_birim,#filter_durum,#filter_kanal_tipi').val('').trigger('change');
         currentFilters = {};
-        loadTable();
+        dataTable.ajax.reload();
     });
 
     // Modal açılınca: kanal tipi Select2 — destroy guard + dropdownParent
@@ -824,8 +870,8 @@ $(document).ready(function () {
         }, 'json').fail(() => { Swal.close(); bildirim('error', 'İstek başarısız'); });
     });
 
-    loadStats();
-    loadTable();
+    // İlk yükleme DataTables ajax'ıyla; özet sayımlar tablo geldikten sonra
+    dataTable.one('draw', loadStats);
 });
 </script>
 </body>

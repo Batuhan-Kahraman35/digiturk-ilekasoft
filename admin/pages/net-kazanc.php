@@ -222,6 +222,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'birim'    => $ozet[$k]['birim'],
                         'bayi'     => $r['bayiEtiket'],
                         'adet'     => (int)$r['toplam'],
+                        'musteri'  => (int)$r['musteriToplam'],   // DtMusteriNo tekil
                         'hakedis'  => round((float)$r['hakedis'], 2),
                         'eksik'    => (bool)$r['eksik'],
                     ];
@@ -552,7 +553,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <div class="card-body tab-content">
                         <div class="tab-pane fade show active" id="tabHakedis">
                             <table id="hakedisTable" class="table table-sm table-bordered table-striped table-hover nowrap w-100">
-                                <thead><tr><th>Dönem</th><th>Birim</th><th>Alt Bayi</th><th class="text-end">Adet</th><th class="text-end">Hakediş (₺)</th></tr></thead>
+                                <thead><tr><th>Dönem</th><th>Birim</th><th>Alt Bayi</th><th class="text-end">Ürün Adet</th><th class="text-end" title="Tekil DT müşteri numarası sayısı">Müşteri Adet</th><th class="text-end">Hakediş (₺)</th></tr></thead>
                                 <tbody></tbody>
                             </table>
                         </div>
@@ -629,7 +630,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         });
         hakedisDT = $('#hakedisTable').DataTable({
             language: DT_DIL, order: [[0, 'asc'], [1, 'asc'], [2, 'asc']], pageLength: 25,
-            columnDefs: [donemKolon, { targets: 4, render: tutarRender('tutar-arti') }]
+            columnDefs: [donemKolon, { targets: 5, render: tutarRender('tutar-arti') }]
         });
         maasDT = $('#maasTable').DataTable({
             language: DT_DIL, order: [[1, 'asc'], [0, 'asc']], pageLength: 25,
@@ -808,6 +809,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             escapeHtml(h.birim),
             escapeHtml(h.bayi) + (h.eksik ? ' <span class="eksik-badge">tanımsız tutar</span>' : ''),
             h.adet,
+            h.musteri,
             h.hakedis
         ]));
         hakedisDT.draw();

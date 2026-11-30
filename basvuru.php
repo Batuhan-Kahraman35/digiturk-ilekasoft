@@ -228,8 +228,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             // Ad soyad / telefon yukarıda doğrulandı; eşlemeden yalnız diğer kolonlar alınır
             $cozum    = webFormAlanlariniIsle($db, $leadFormId ?: null, $webAlanlar, DIS_BASVURU_KULLANICI);
-            $aciklama = 'Dış başvuru formu' . (!empty($cozum['Basvuru_Aciklama']) ? "
-" . $cozum['Basvuru_Aciklama'] : '');
+            $aciklama = trim((string)($cozum['Basvuru_Aciklama'] ?? ''));
 
             $now  = date('Y-m-d H:i:s');
             $data = [

@@ -65,29 +65,31 @@ $uyeSildirmeEmailAlicilar = [
 ];
 
 /**
- * Dağıtım şablonları (profil). Tarih ifadeleri MSSQL sabitidir (kullanıcı girdisi yok).
- *   kidem    : Dün 19:00'dan sonrası → Departman 9 (Kıdemli Agent)
- *   kidemsiz : Önceki gün 19:00 – dün 19:00 arası + İletişim Durum=1 (Ulaşılamadı) → Departman 23 (Kıdemsiz Agent)
+ * Dağıtım şablonları (profil). Tarih kriteri yok: hiç dağıtılmamış (Basvurular_SonDagitimTarihi IS NULL)
+ * başvurular dağıtılır; kosulWhere profile özel ek şarttır (MSSQL sabiti, kullanıcı girdisi yok).
+ *   kidem    : Departman 9 (Kıdemli Agent)
+ *   kidemsiz : İletişim durumu "Ulaşılamadı sayılır" (BasvuruIletisimDurum_UlasilamadiSayilir=1) → Departman 23 (Kıdemsiz Agent)
  * Dağıtım yalnızca kullanıcının kendi birimi + alt birimlerine yapılır (birimAgaci).
- * @return array|null ['ad', 'dept'=>[], 'tarihWhere', 'aciklama']
+ * @return array|null ['ad', 'dept'=>[], 'kosulWhere', 'aciklama']
  */
 function dagitimProfili(string $tip): ?array {
-    $dun19    = "DATEADD(HOUR, 19, CAST(CAST(DATEADD(DAY, -1, GETDATE()) AS DATE) AS DATETIME))";
-    $onceki19 = "DATEADD(HOUR, 19, CAST(CAST(DATEADD(DAY, -2, GETDATE()) AS DATE) AS DATETIME))";
     switch ($tip) {
         case 'kidem':
             return [
                 'ad'         => 'Kıdemli Agent',
                 'dept'       => [9],
-                'tarihWhere' => "t.OlusturmaTarihi >= $dun19",
-                'aciklama'   => 'Dün 19:00 sonrası oluşturulan başvurular',
+                'kosulWhere' => "1=1",
+                'aciklama'   => 'Daha önce hiç dağıtılmamış başvurular',
             ];
         case 'kidemsiz':
             return [
                 'ad'         => 'Kıdemsiz Agent',
                 'dept'       => [23],
-                'tarihWhere' => "t.OlusturmaTarihi >= $onceki19 AND t.OlusturmaTarihi < $dun19 AND t.Basvurular_IletisimDurum_ID = 1",
-                'aciklama'   => "Önceki gün 19:00 – dün 19:00 arası, İletişim Durumu 'Ulaşılamadı' başvurular",
+                // "Ulaşılamadı sayılır" bayrağı açık durumlar (Meşgul, Cevap Vermedi, ... + eski Ulaşılamadı);
+                // liste basvuru-durum-yonetimi > İletişim Durumları'ndan yönetilir
+                'kosulWhere' => "t.Basvurular_IletisimDurum_ID IN (SELECT BasvuruIletisimDurum_id FROM BasvuruIletisimDurum
+                                                                   WHERE BasvuruIletisimDurum_UlasilamadiSayilir = 1)",
+                'aciklama'   => "Daha önce hiç dağıtılmamış, müşteriye ulaşılamamış (Meşgul, Cevap Vermedi vb.) başvurular",
             ];
         default:
             return null;
@@ -96,15 +98,34 @@ function dagitimProfili(string $tip): ?array {
 
 /**
  * Dağıt modalındaki ek filtre anahtarları → WHERE parçası (parametresiz sabit ifadeler).
+ *   sadece_atanmamis (varsayılan 1): kimseye atanmamış olanlar
  *   sadece_otp    (varsayılan 1): yalnız OTP onaylı
  *   sadece_isimli (varsayılan 0): İsim ve Soyisim dolu
+ *   sadece_platform (varsayılan 0): reklam platformuna bağlı lead formundan gelen
+ *   reklam_platformlari[]          : sadece_platform=1 iken seçili platformlar (boşsa tümü)
  *   sadece_reklam (varsayılan 0): reklam lead formundan gelen
  *   reklam_leadformlari[]        : sadece_reklam=1 iken seçili lead formları (boşsa tümü)
  *   tarih_bas / tarih_bit (Y-m-d, isteğe bağlı): OlusturmaTarihi aralığı (bitiş günü dahil)
  */
 function dagitimEkWhere(array $post): string {
     $w = '';
+    if (($post['sadece_atanmamis'] ?? '1') === '1') $w .= " AND t.Basvurular_AtananKullanici_ID IS NULL";
     if (($post['sadece_otp'] ?? '1') === '1')    $w .= " AND t.Basvurular_OtpDurum = 'onayli'";
+    if (($post['sadece_platform'] ?? '0') === '1') {
+        // Lead Formu → Sayfa → Kampanya → Hesap → Platform. Değerler int'e çevrilir → enjeksiyon riski yok.
+        $platIds = array_values(array_unique(array_filter(
+            array_map('intval', (array)($post['reklam_platformlari'] ?? [])),
+            fn($v) => $v > 0
+        )));
+        $w .= " AND EXISTS (
+            SELECT 1 FROM ReklamLeadFormlari pf
+            INNER JOIN ReklamFacebookSayfalari ps ON ps.ReklamFacebookSayfalari_id = pf.ReklamLeadFormlari_Sayfa_id
+            INNER JOIN ReklamKampanyalari pk      ON pk.ReklamKampanyalari_id     = ps.ReklamFacebookSayfalari_Kampanya_id
+            INNER JOIN ReklamHesaplari ph         ON ph.ReklamHesaplari_id        = pk.ReklamKampanyalari_Hesap_id
+            WHERE pf.ReklamLeadFormlari_id = t.ReklamLeadFormlari_ID"
+            . (!empty($platIds) ? " AND ph.ReklamHesaplari_Platform_id IN (" . implode(',', $platIds) . ")" : '')
+            . ")";
+    }
     if (($post['sadece_isimli'] ?? '0') === '1') $w .= " AND LTRIM(RTRIM(ISNULL(t.Isim, ''))) <> '' AND LTRIM(RTRIM(ISNULL(t.Soyisim, ''))) <> ''";
     if (($post['sadece_reklam'] ?? '0') === '1') {
         $w .= " AND t.ReklamLeadFormlari_ID IS NOT NULL";
@@ -489,6 +510,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($excelAction, ['excel_indi
     $atananF    = $_POST['f_atanan']        ?? '';
     $leadFormF  = $_POST['f_lead_formu']    ?? '';
     $indirmeF   = $_POST['f_indirme']       ?? '';
+    $dagitimF   = $_POST['f_dagitim']       ?? '';
     $tarihBas   = trim($_POST['f_tarih_bas'] ?? '');
     $tarihBit   = trim($_POST['f_tarih_bit'] ?? '');
 
@@ -538,6 +560,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($excelAction, ['excel_indi
     if ($lfKosul) { $whereFilt[] = '(' . implode(' OR ', $lfKosul) . ')'; }
     if ($indirmeF === '1')     { $whereFilt[] = "t.Basvurular_SonExcelIndirmeTarihi IS NOT NULL"; }
     elseif ($indirmeF === '0') { $whereFilt[] = "t.Basvurular_SonExcelIndirmeTarihi IS NULL"; }
+    if ($dagitimF === '1')     { $whereFilt[] = "t.Basvurular_SonDagitimTarihi IS NOT NULL"; }
+    elseif ($dagitimF === '0') { $whereFilt[] = "t.Basvurular_SonDagitimTarihi IS NULL"; }
     if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/', $tarihBas)) {
         $whereFilt[]  = "t.OlusturmaTarihi >= ?";
         $paramsFilt[] = str_replace('T', ' ', $tarihBas) . ':00';
@@ -724,8 +748,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     't.ReklamLeadFormlari_ID');
                 $bekleyen = (int)($db->fetchOne(
                     "SELECT COUNT(*) AS c FROM Basvurular t
-                     WHERE t.Basvurular_AtananKullanici_ID IS NULL
-                       AND ({$prof['tarihWhere']})$otpWhere AND $wB",
+                     WHERE t.Basvurular_SonDagitimTarihi IS NULL
+                       AND ({$prof['kosulWhere']})$otpWhere AND $wB",
                     $pB)['c'] ?? 0);
 
                 $phB   = implode(',', array_fill(0, count($agac), '?'));
@@ -785,9 +809,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (empty($adetler)) { echo json_encode(['success' => false, 'message' => 'Geçerli kişi bulunamadı.']); break; }
                 $toplamIstenen = array_sum($adetler);
 
-                // Hedef başvurular (profil tarih/durum kriteri + atanmamış + birim kapsamı).
+                // Hedef başvurular (hiç dağıtılmamış + profil kriteri + birim kapsamı).
                 // İstenen toplam kadar TOP ile çekilir; gerçek bekleyen azsa doğal olarak kısılır.
-                // Ek filtreler: OTP Doğrulananlar / İsim soyismi olanlar / Reklamdan gelenler
+                // Ek filtreler: Atanmayanlar / OTP / İsim soyisim / Platform / Reklam
                 $otpWhere = dagitimEkWhere($_POST);
 
                 [$wB, $pB] = basvuruBirimKisitWhere($agac,
@@ -795,9 +819,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     '(SELECT pp.DigiturkAltBayiPersonel_AltBayiId FROM DigiturkAltBayiPersonel pp WHERE pp.DigiturkAltBayiPersonel_Id = t.AltBayiPersonel_ID)',
                     't.ReklamLeadFormlari_ID');
                 $hedefler = $db->fetchAll("
-                    SELECT TOP (?) t.Basvurular_id FROM Basvurular t
-                    WHERE t.Basvurular_AtananKullanici_ID IS NULL
-                      AND ({$prof['tarihWhere']})$otpWhere AND $wB
+                    SELECT TOP (?) t.Basvurular_id, t.Basvurular_AtananKullanici_ID FROM Basvurular t
+                    WHERE t.Basvurular_SonDagitimTarihi IS NULL
+                      AND ({$prof['kosulWhere']})$otpWhere AND $wB
                     ORDER BY t.Basvurular_id",
                     array_merge([$toplamIstenen], $pB));
                 if (empty($hedefler)) { echo json_encode(['success' => false, 'message' => 'Dağıtılacak başvuru yok.']); break; }
@@ -805,6 +829,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Havuzu kişilere sırayla dilimle: her kişiye girdiği adet kadar başvuru (FIFO).
                 // Havuz istenenden azsa son kişiler eksik/boş kalır (doğal kısıt).
                 $havuz = array_map(fn($h) => (int)$h['Basvurular_id'], $hedefler);
+                // "Atanmayanları Dağıt" kapalıyken atanmış kayıt da gelebilir → log için eski atanan
+                $mevcutAtanan = [];
+                foreach ($hedefler as $h) $mevcutAtanan[(int)$h['Basvurular_id']] = $h['Basvurular_AtananKullanici_ID'] !== null ? (int)$h['Basvurular_AtananKullanici_ID'] : null;
                 $gruplar = [];
                 $ofset = 0;
                 foreach ($adetler as $kid => $ad) {
@@ -822,14 +849,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $db->execute("
                             UPDATE Basvurular
                             SET Basvurular_AtananKullanici_ID = ?, Basvurular_AtamaTarihi = ?,
+                                Basvurular_DagitimSayisi    = ISNULL(Basvurular_DagitimSayisi, 0) + 1,
+                                Basvurular_SonDagitimTarihi = ?, Basvurular_SonDagitan_ID = ?,
                                 GuncelleyenKullanici = ?, GuncellemeTarihi = ?
                             WHERE Basvurular_id IN ($ph)",
-                            array_merge([$kid, $now, $kullaniciId, $now], $ids));
+                            array_merge([$kid, $now, $now, $kullaniciId, $kullaniciId, $now], $ids));
                         foreach ($ids as $bid) {
                             basvuruLogKaydet($db, $bid, 'GUNCELLE',
-                                ['Basvurular_AtananKullanici_ID' => null],
-                                ['Basvurular_AtananKullanici_ID' => $kid, 'Basvurular_AtamaTarihi' => $now],
-                                $kullaniciId, 'Toplu dağıtım (' . $prof['ad'] . ') ile atandı');
+                                ['Basvurular_AtananKullanici_ID' => $mevcutAtanan[$bid] ?? null],
+                                ['Basvurular_AtananKullanici_ID' => $kid, 'Basvurular_AtamaTarihi' => $now, 'Basvurular_SonDagitimTarihi' => $now],
+                                $kullaniciId, 'Toplu dağıtım (' . $prof['ad'] . ') ile ' . (($mevcutAtanan[$bid] ?? null) === null ? 'atandı' : 'yeniden atandı'));
                         }
                         $toplam += count($ids);
                     }
@@ -936,13 +965,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $db->execute("
                             UPDATE Basvurular
                             SET Basvurular_AtananKullanici_ID = ?, Basvurular_AtamaTarihi = ?,
+                                Basvurular_DagitimSayisi    = ISNULL(Basvurular_DagitimSayisi, 0) + 1,
+                                Basvurular_SonDagitimTarihi = ?, Basvurular_SonDagitan_ID = ?,
                                 GuncelleyenKullanici = ?, GuncellemeTarihi = ?
                             WHERE Basvurular_id IN ($ph)",
-                            array_merge([$kid, $now, $kullaniciId, $now], $ids));
+                            array_merge([$kid, $now, $now, $kullaniciId, $kullaniciId, $now], $ids));
                         foreach ($ids as $bid) {
                             basvuruLogKaydet($db, $bid, 'GUNCELLE',
                                 ['Basvurular_AtananKullanici_ID' => $mevcutAtanan[$bid]],
-                                ['Basvurular_AtananKullanici_ID' => $kid, 'Basvurular_AtamaTarihi' => $now],
+                                ['Basvurular_AtananKullanici_ID' => $kid, 'Basvurular_AtamaTarihi' => $now, 'Basvurular_SonDagitimTarihi' => $now],
                                 $kullaniciId, 'Manuel dağıtım ile ' . ($mevcutAtanan[$bid] === null ? 'atandı' : 'yeniden atandı'));
                         }
                         $toplam += count($ids);
@@ -975,6 +1006,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $atananF    = $_POST['f_atanan']        ?? '';
                 $leadFormF  = $_POST['f_lead_formu']    ?? '';
                 $indirmeF   = $_POST['f_indirme']       ?? '';
+                $dagitimF   = $_POST['f_dagitim']       ?? '';
                 $tarihBas   = trim($_POST['f_tarih_bas'] ?? '');
                 $tarihBit   = trim($_POST['f_tarih_bit'] ?? '');
 
@@ -1029,6 +1061,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Excel indirme durumu: '1' → indirilmiş, '0' → hiç indirilmemiş
                 if ($indirmeF === '1')     { $whereFilt[] = "t.Basvurular_SonExcelIndirmeTarihi IS NOT NULL"; }
                 elseif ($indirmeF === '0') { $whereFilt[] = "t.Basvurular_SonExcelIndirmeTarihi IS NULL"; }
+                // Dağıtım durumu: '1' → dağıtılmış, '0' → hiç dağıtılmamış
+                if ($dagitimF === '1')     { $whereFilt[] = "t.Basvurular_SonDagitimTarihi IS NOT NULL"; }
+                elseif ($dagitimF === '0') { $whereFilt[] = "t.Basvurular_SonDagitimTarihi IS NULL"; }
                 // datetime-local: "YYYY-MM-DDTHH:MM" → "YYYY-MM-DD HH:MM:SS"
                 if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/', $tarihBas)) {
                     $whereFilt[]  = "t.OlusturmaTarihi >= ?";
@@ -1089,6 +1124,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     12 => 'ak.kullanici_ad',
                     13 => 't.ReklamLeadFormlari_ID',
                     14 => 't.Basvurular_SonExcelIndirmeTarihi',
+                    15 => 't.Basvurular_SonDagitimTarihi',
                 ];
                 $orderIdx = (int)($_POST['order'][0]['column'] ?? 11);
                 $orderBy  = $orderMap[$orderIdx] ?? 't.OlusturmaTarihi';
@@ -1173,6 +1209,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             t.Basvurular_ExcelIndirmeSayisi AS ExcelIndirmeSayisi,
                             CONVERT(VARCHAR(19), t.Basvurular_SonExcelIndirmeTarihi, 120) AS SonExcelIndirmeTarihi,
                             LTRIM(RTRIM(CONCAT(ISNULL(ei.kullanici_ad, ''), ' ', ISNULL(ei.kullanici_soyad, '')))) AS SonExcelIndiren,
+                            t.Basvurular_DagitimSayisi AS DagitimSayisi,
+                            CONVERT(VARCHAR(19), t.Basvurular_SonDagitimTarihi, 120) AS SonDagitimTarihi,
+                            LTRIM(RTRIM(CONCAT(ISNULL(dg.kullanici_ad, ''), ' ', ISNULL(dg.kullanici_soyad, '')))) AS SonDagitan,
                             CONVERT(VARCHAR(19), t.OlusturmaTarihi, 120) AS OlusturmaTarihi
                         FROM Sayfa s
                         INNER JOIN Basvurular t ON t.Basvurular_id = s.Basvurular_id
@@ -1184,6 +1223,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         LEFT JOIN kullanicilar           ak  ON ak.kullanici_id             = t.Basvurular_AtananKullanici_ID
                         LEFT JOIN ReklamLeadFormlari lf ON lf.ReklamLeadFormlari_id = t.ReklamLeadFormlari_ID
                         LEFT JOIN kullanicilar           ei  ON ei.kullanici_id             = t.Basvurular_SonExcelIndiren_ID
+                        LEFT JOIN kullanicilar           dg  ON dg.kullanici_id             = t.Basvurular_SonDagitan_ID
                         $birimApplySql
                         OUTER APPLY (
                             SELECT COUNT(*) AS MukerrerAdet
@@ -1491,14 +1531,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $wParams[] = $kullaniciId;
                 }
                 $wClause = $wParts ? implode(' AND ', $wParts) : '1=1';
-                // İnfobox sayaçları dağıtım şablonlarıyla aynı kriteri kullanır (atanmamış + profil tarih/durum)
-                $kidemTarih    = dagitimProfili('kidem')['tarihWhere'];
-                $kidemsizTarih = dagitimProfili('kidemsiz')['tarihWhere'];
+                // İnfobox sayaçları "Başvuruları Dağıt" varsayılanıyla aynı kriteri kullanır:
+                // hiç dağıtılmamış + atanmamış (Atanmayanları Dağıt açık) + profil koşulu (kosulWhere)
+                $kidemKosul    = dagitimProfili('kidem')['kosulWhere'];
+                $kidemsizKosul = dagitimProfili('kidemsiz')['kosulWhere'];
+                $dagitilmamis  = "t.Basvurular_SonDagitimTarihi IS NULL AND t.Basvurular_AtananKullanici_ID IS NULL";
                 $stats = [
                     'toplam'    => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE $wClause", $wParams)['c'] ?? 0,
                     'bugun'     => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE CAST(t.OlusturmaTarihi AS DATE) = CAST(GETDATE() AS DATE) AND $wClause", $wParams)['c'] ?? 0,
-                    'atanmamis' => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE t.Basvurular_AtananKullanici_ID IS NULL AND ($kidemTarih) AND $wClause", $wParams)['c'] ?? 0,
-                    'kidemsiz'  => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE t.Basvurular_AtananKullanici_ID IS NULL AND ($kidemsizTarih) AND $wClause", $wParams)['c'] ?? 0,
+                    'atanmamis' => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE $dagitilmamis AND ($kidemKosul) AND $wClause", $wParams)['c'] ?? 0,
+                    'kidemsiz'  => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE $dagitilmamis AND ($kidemsizKosul) AND $wClause", $wParams)['c'] ?? 0,
                     'indirilmemis' => $db->fetchOne("SELECT COUNT(*) AS c FROM Basvurular t WHERE t.Basvurular_SonExcelIndirmeTarihi IS NULL AND $wClause", $wParams)['c'] ?? 0,
                 ];
                 echo json_encode(['success' => true, 'data' => $stats]);
@@ -1988,13 +2030,24 @@ $dagitLeadFormlari = $db->fetchAll("
             CASE WHEN s.ReklamFacebookSayfalari_SayfaAdi IS NOT NULL
                  THEN CONCAT(' — ', s.ReklamFacebookSayfalari_SayfaAdi) ELSE '' END
         ) AS ad,
-        NULLIF(LTRIM(RTRIM(CAST(f.ReklamLeadFormlari_FormID AS NVARCHAR(100)))), '') AS form_id
+        NULLIF(LTRIM(RTRIM(CAST(f.ReklamLeadFormlari_FormID AS NVARCHAR(100)))), '') AS form_id,
+        h.ReklamHesaplari_Platform_id AS platform_id
     FROM ReklamLeadFormlari f
     LEFT JOIN ReklamFacebookSayfalari s ON s.ReklamFacebookSayfalari_id = f.ReklamLeadFormlari_Sayfa_id
+    LEFT JOIN ReklamKampanyalari k ON k.ReklamKampanyalari_id = s.ReklamFacebookSayfalari_Kampanya_id
+    LEFT JOIN ReklamHesaplari h    ON h.ReklamHesaplari_id    = k.ReklamKampanyalari_Hesap_id
     WHERE EXISTS (
         SELECT 1 FROM Basvurular b WHERE b.ReklamLeadFormlari_ID = f.ReklamLeadFormlari_id
     )
     ORDER BY s.ReklamFacebookSayfalari_SayfaAdi, f.ReklamLeadFormlari_FormAdi
+");
+
+// Dağıt modalı "Platformdan gelenler" listesi (reklam-yonetimi → Platformlar)
+$dagitPlatformlar = $db->fetchAll("
+    SELECT ReklamPlatformlari_id AS id, ReklamPlatformlari_Adi AS ad
+    FROM ReklamPlatformlari
+    WHERE Durum = 1
+    ORDER BY ReklamPlatformlari_Adi
 ");
 ?>
 <!DOCTYPE html>
@@ -2069,22 +2122,22 @@ $dagitLeadFormlari = $db->fetchAll("
                         </div>
                     </div>
                     <div class="col-xl col-md-4 col-sm-6">
-                        <div class="info-box text-bg-warning" title="Kıdemli şablonu: atanmamış + dün 19:00 sonrası oluşturulan başvurular">
+                        <div class="info-box text-bg-warning" title="Kıdemli şablonu: hiç dağıtılmamış ve kimseye atanmamış başvurular">
                             <span class="info-box-icon"><i class="bi bi-hourglass-split"></i></span>
                             <div class="info-box-content">
                                 <span class="info-box-text">Atanmamış (Kıdemli)</span>
                                 <span class="info-box-number" id="stat-atanmamis">0</span>
-                                <span class="progress-description" style="font-size:.7rem;opacity:.75;">Dün 19:00 sonrası gelenler</span>
+                                <span class="progress-description" style="font-size:.7rem;opacity:.75;">Hiç dağıtılmamış</span>
                             </div>
                         </div>
                     </div>
                     <div class="col-xl col-md-4 col-sm-6">
-                        <div class="info-box text-bg-danger" title="Kıdemsiz şablonu: atanmamış + önceki gün 19:00 – dün 19:00 arası + Ulaşılamadı">
+                        <div class="info-box text-bg-danger" title="Kıdemsiz şablonu: hiç dağıtılmamış, atanmamış ve müşteriye ulaşılamamış (Meşgul, Cevap Vermedi vb. — Ulaşılamadı sayılır durumlar)">
                             <span class="info-box-icon"><i class="bi bi-telephone-x"></i></span>
                             <div class="info-box-content">
                                 <span class="info-box-text">Atanmamış (Kıdemsiz)</span>
                                 <span class="info-box-number" id="stat-kidemsiz">0</span>
-                                <span class="progress-description" style="font-size:.7rem;opacity:.75;">Önceki gün 19:00 – dün 19:00, Ulaşılamadı</span>
+                                <span class="progress-description" style="font-size:.7rem;opacity:.75;">Hiç dağıtılmamış, ulaşılamayan</span>
                             </div>
                         </div>
                     </div>
@@ -2218,6 +2271,14 @@ $dagitLeadFormlari = $db->fetchAll("
                                     </select>
                                 </div>
                                 <div class="col-md-3">
+                                    <label class="form-label">Dağıtım</label>
+                                    <select class="form-select" name="dagitim" id="filter_dagitim">
+                                        <option value="">Tümü</option>
+                                        <option value="1">Dağıtılmış</option>
+                                        <option value="0">Dağıtılmamış</option>
+                                    </select>
+                                </div>
+                                <div class="col-md-3">
                                     <label class="form-label">Başlangıç Tarihi</label>
                                     <input type="datetime-local" class="form-control" name="tarih_bas" id="filter_tarih_bas">
                                 </div>
@@ -2288,6 +2349,7 @@ $dagitLeadFormlari = $db->fetchAll("
                                     <th class="text-center">Atanan</th>
                                     <th class="text-center">Reklam</th>
                                     <th class="text-center" title="Excel'e indirildi mi?">İndirildi</th>
+                                    <th class="text-center" title="Başvuruları Dağıt ile dağıtıldı mı?">Dağıtıldı</th>
                                     <th class="text-center" style="width:44px">OTP</th>
                                     <th style="width:190px">İşlemler</th>
                                 </tr>
@@ -2454,6 +2516,12 @@ $dagitLeadFormlari = $db->fetchAll("
 
         <div class="mb-3">
           <div class="form-check form-switch">
+            <input class="form-check-input dagit-filtre" type="checkbox" role="switch" id="dagitSadeceAtanmamis" checked>
+            <label class="form-check-label" for="dagitSadeceAtanmamis">
+              Atanmayanları Dağıt <span class="text-muted small">(işaretsizse atanmış ama hiç dağıtılmamışlar da yeniden atanır)</span>
+            </label>
+          </div>
+          <div class="form-check form-switch">
             <input class="form-check-input dagit-filtre" type="checkbox" role="switch" id="dagitSadeceOtp" checked>
             <label class="form-check-label" for="dagitSadeceOtp">
               OTP Doğrulananlar <span class="text-muted small">(işaretsizse tüm başvurular dağıtılır)</span>
@@ -2465,6 +2533,37 @@ $dagitLeadFormlari = $db->fetchAll("
               İsim soyismi olanlar <span class="text-muted small">(isim ve soyisim dolu olanlar)</span>
             </label>
           </div>
+          <div class="form-check form-switch">
+            <input class="form-check-input dagit-filtre" type="checkbox" role="switch" id="dagitSadecePlatform">
+            <label class="form-check-label" for="dagitSadecePlatform">
+              Platformdan gelenler <span class="text-muted small">(reklam platformuna bağlı lead formundan gelenler)</span>
+            </label>
+          </div>
+
+          <!-- Platform seçimi: yalnız "Platformdan gelenler" açıkken görünür -->
+          <div id="dagitPlatformAlan" class="d-none mt-2 mb-2 ms-4">
+            <div class="dropdown">
+              <button class="btn btn-sm btn-outline-secondary dropdown-toggle w-100 text-start" type="button"
+                      data-bs-toggle="dropdown" data-bs-auto-close="outside">
+                <span id="dagitPlatformOzet">Tüm platformlar</span>
+              </button>
+              <div class="dropdown-menu w-100 p-2" style="max-height:320px;overflow:auto">
+                <input type="text" class="form-control form-control-sm mb-2" id="dagitPlatformAra" placeholder="Platform ara...">
+                <?php foreach ($dagitPlatformlar as $pl): ?>
+                <div class="form-check form-switch dagit-platform-satir" data-ad="<?= htmlspecialchars(mb_strtolower($pl['ad'], 'UTF-8')) ?>">
+                  <input class="form-check-input dagit-platform" type="checkbox" role="switch"
+                         value="<?= (int)$pl['id'] ?>" id="dpl_<?= (int)$pl['id'] ?>">
+                  <label class="form-check-label small" for="dpl_<?= (int)$pl['id'] ?>"><?= htmlspecialchars($pl['ad']) ?></label>
+                </div>
+                <?php endforeach; ?>
+                <?php if (empty($dagitPlatformlar)): ?>
+                <div class="text-muted small">Platform bulunamadı.</div>
+                <?php endif; ?>
+              </div>
+            </div>
+            <div class="form-text">Hiçbiri seçilmezse platforma bağlı tüm lead formları dağıtılır. Seçim, aşağıdaki lead formu listesini de daraltır.</div>
+          </div>
+
           <div class="form-check form-switch">
             <input class="form-check-input dagit-filtre" type="checkbox" role="switch" id="dagitSadeceReklam">
             <label class="form-check-label" for="dagitSadeceReklam">
@@ -2486,7 +2585,8 @@ $dagitLeadFormlari = $db->fetchAll("
                   <button type="button" class="btn btn-sm btn-link p-0 text-danger" id="dagitReklamSayfaTemizle">Temizle</button>
                 </div>
                 <?php foreach ($dagitLeadFormlari as $lf): ?>
-                <div class="form-check form-switch dagit-sayfa-satir" data-ad="<?= htmlspecialchars(mb_strtolower($lf['ad'], 'UTF-8')) ?>">
+                <div class="form-check form-switch dagit-sayfa-satir" data-ad="<?= htmlspecialchars(mb_strtolower($lf['ad'], 'UTF-8')) ?>"
+                     data-platform="<?= (int)($lf['platform_id'] ?? 0) ?>">
                   <input class="form-check-input dagit-reklam-sayfa" type="checkbox" role="switch"
                          value="<?= (int)$lf['id'] ?>" id="drs_<?= (int)$lf['id'] ?>">
                   <label class="form-check-label small" for="drs_<?= (int)$lf['id'] ?>"><?= htmlspecialchars($lf['ad']) ?></label>
@@ -2516,7 +2616,7 @@ $dagitLeadFormlari = $db->fetchAll("
           <div class="alert alert-info mb-3">
             <div class="fw-bold mb-1"><i class="bi bi-diagram-3"></i> Şablon: <span id="dagitProfilAd">—</span></div>
             <div class="small text-muted mb-2" id="dagitAciklama">—</div>
-            <span id="dagitBekleyenEtiket">Dağıtılacak (henüz atanmamış) başvuru</span>: <strong id="dagitBekleyen">0</strong><br>
+            <span id="dagitBekleyenEtiket">Dağıtılacak (hiç dağıtılmamış) başvuru</span>: <strong id="dagitBekleyen">0</strong><br>
             Seçili kişi: <strong id="dagitSecili">0</strong> &middot; Toplam girilen: <strong id="dagitGirilen">0</strong> &middot; Kalan: <strong id="dagitKalan">0</strong>
           </div>
           <div class="d-flex justify-content-between align-items-center mb-1">
@@ -2602,6 +2702,7 @@ $dagitLeadFormlari = $db->fetchAll("
                     d.f_surec_durum     = $('#filter_surec_durum').val() || '';
                     d.f_iletisim_durum  = $('#filter_iletisim_durum').val() || '';
                     d.f_indirme         = $('#filter_indirme').val() || '';
+                    d.f_dagitim         = $('#filter_dagitim').val() || '';
                     d.f_tarih_bas      = $('#filter_tarih_bas').val() || '';
                     d.f_tarih_bit       = $('#filter_tarih_bit').val() || '';
                     return d;
@@ -2624,6 +2725,7 @@ $dagitLeadFormlari = $db->fetchAll("
                 { data: null, className: 'text-center', render: (d, t, r) => atananCell(r) },
                 { data: 'LeadFormuID', className: 'text-center', render: (d, t, r) => leadFormuCell(r) },
                 { data: 'SonExcelIndirmeTarihi', className: 'text-center', render: (d, t, r) => excelIndirmeCell(r) },
+                { data: 'SonDagitimTarihi', className: 'text-center', render: (d, t, r) => dagitimCell(r) },
                 { data: null, className: 'text-center', orderable: false, render: (d, t, r) => otpDurumIkon(r) },
                 { data: null, orderable: false, render: (d, t, r) => islemlerCell(r) }
             ],
@@ -2672,6 +2774,14 @@ $dagitLeadFormlari = $db->fetchAll("
             dataTable.ajax.reload();
         });
 
+        // Telefon yanındaki 📞: panel telefonundan ara
+        $('#kayitTable tbody').on('click', '.tel-ara', function (e) {
+            e.stopPropagation();
+            const tel = $(this).attr('data-tel');
+            // Arama sonucu (meşgul vb. otomatik / görüşme sonrası temsilci seçimi) bu başvurunun İletişim Geçmişi'ne yazılır
+            if (tel && typeof window.santralAra === 'function') window.santralAra(tel, { basvuruId: parseInt($(this).attr('data-id'), 10) || 0 });
+        });
+
         // Telefon hücresine tıklayınca boşluksuz panoya kopyala
         $('#kayitTable tbody').on('click', '.tel-kopya', function () {
             const tel = $(this).attr('data-tel');
@@ -2701,7 +2811,7 @@ $dagitLeadFormlari = $db->fetchAll("
 
         $('#clearFilters').on('click', function () {
             $('#filterForm')[0].reset();
-            $('#filter_birim, #filter_personel, #filter_atanan, #filter_sayfa, #filter_kampanya, #filter_basvuru_durum, #filter_surec_durum, #filter_iletisim_durum, #filter_indirme').val('').trigger('change');
+            $('#filter_birim, #filter_personel, #filter_atanan, #filter_sayfa, #filter_kampanya, #filter_basvuru_durum, #filter_surec_durum, #filter_iletisim_durum, #filter_indirme, #filter_dagitim').val('').trigger('change');
             $('#filter_lead_formu').val(null).trigger('change');
             dataTable.ajax.reload();
             showToast('Filtreler temizlendi', 'info');
@@ -2722,6 +2832,7 @@ $dagitLeadFormlari = $db->fetchAll("
                 f_surec_durum:     $('#filter_surec_durum').val() || '',
                 f_iletisim_durum:  $('#filter_iletisim_durum').val() || '',
                 f_indirme:         $('#filter_indirme').val() || '',
+                f_dagitim:         $('#filter_dagitim').val() || '',
                 f_tarih_bas:      $('#filter_tarih_bas').val() || '',
                 f_tarih_bit:       $('#filter_tarih_bit').val() || '',
                 o_isimsiz_haric:   $('#excelIsimsizHaric').is(':checked') ? '1' : '0',
@@ -2786,7 +2897,7 @@ $dagitLeadFormlari = $db->fetchAll("
             $('#dagitSablonAlan').toggleClass('d-none', manuel);
             $('#dagitManuelBilgi').toggleClass('d-none', !manuel);
             $('#dagitManuelSayi').text(dagitManuelIds.length);
-            $('#dagitBekleyenEtiket').text(manuel ? 'Dağıtılacak (seçili) başvuru' : 'Dağıtılacak (henüz atanmamış) başvuru');
+            $('#dagitBekleyenEtiket').text(manuel ? 'Dağıtılacak (seçili) başvuru' : 'Dağıtılacak (hiç dağıtılmamış) başvuru');
             new bootstrap.Modal('#dagitModal').show();
             if (manuel) dagitManuelOnizle();
         });
@@ -2864,13 +2975,30 @@ $dagitLeadFormlari = $db->fetchAll("
             }
         });
 
-        // Sayfa listesinde arama
-        $('#dagitReklamSayfaAra').on('input', function () {
+        // "Platformdan gelenler" açık/kapalı → platform dropdown'ını göster/gizle
+        $('#dagitSadecePlatform').on('change', function () {
+            $('#dagitPlatformAlan').toggleClass('d-none', !this.checked);
+            if (!this.checked) $('.dagit-platform').prop('checked', false);
+            dagitPlatformOzet();
+            dagitLeadFormFiltrele();
+        });
+
+        $('#dagitPlatformAra').on('input', function () {
             const q = (this.value || '').toLocaleLowerCase('tr');
-            $('.dagit-sayfa-satir').each(function () {
+            $('.dagit-platform-satir').each(function () {
                 $(this).toggleClass('d-none', q !== '' && String($(this).data('ad')).indexOf(q) === -1);
             });
         });
+
+        // Platform seçimi → özet + lead formu listesini daralt + önizlemeyi tazele
+        $(document).on('change', '.dagit-platform', function () {
+            dagitPlatformOzet();
+            dagitLeadFormFiltrele();
+            if (dagitTip) $('.dagit-sablon[data-tip="' + dagitTip + '"]').trigger('click');
+        });
+
+        // Sayfa listesinde arama
+        $('#dagitReklamSayfaAra').on('input', dagitLeadFormFiltrele);
 
         // Tümünü seç / temizle (yalnız görünür satırlar)
         $('#dagitReklamSayfaTumu').on('click', function () {
@@ -2954,10 +3082,14 @@ $dagitLeadFormlari = $db->fetchAll("
     // Modal özeti: seçili kişi sayısı + toplam girilen + kalan (bekleyen - girilen)
     // Dağıt modalı filtre anahtarları → POST parametreleri
     function dagitFiltreler() {
-        const reklam = $('#dagitSadeceReklam').is(':checked');
+        const reklam   = $('#dagitSadeceReklam').is(':checked');
+        const platform = $('#dagitSadecePlatform').is(':checked');
         return {
+            sadece_atanmamis: $('#dagitSadeceAtanmamis').is(':checked') ? '1' : '0',
             sadece_otp:      $('#dagitSadeceOtp').is(':checked') ? '1' : '0',
             sadece_isimli:   $('#dagitSadeceIsimli').is(':checked') ? '1' : '0',
+            sadece_platform: platform ? '1' : '0',
+            reklam_platformlari: platform ? $('.dagit-platform:checked').map(function () { return this.value; }).get() : [],
             sadece_reklam:   reklam ? '1' : '0',
             reklam_leadformlari: reklam ? dagitSeciliLeadFormlari() : [],
             karaliste_haric: dagitKaraListeHaric(),
@@ -2983,6 +3115,37 @@ $dagitLeadFormlari = $db->fetchAll("
         if (n === 1)      metin = $('label[for="drs_' + $sec.val() + '"]').text().trim();
         else if (n > 1)   metin = n + ' lead formu seçildi';
         $('#dagitReklamSayfaOzet').text(metin);
+    }
+
+    // Platform dropdown özeti (seçim yoksa "Tüm platformlar")
+    function dagitPlatformOzet() {
+        const $sec = $('.dagit-platform:checked');
+        const n = $sec.length;
+        let metin = 'Tüm platformlar';
+        if (n === 1)      metin = $('label[for="dpl_' + $sec.val() + '"]').text().trim();
+        else if (n > 1)   metin = n + ' platform seçildi';
+        $('#dagitPlatformOzet').text(metin);
+    }
+
+    // Lead formu listesi: arama metni + seçili platformlar. Platform dışı kalan seçimler kaldırılır.
+    function dagitLeadFormFiltrele() {
+        const q = ($('#dagitReklamSayfaAra').val() || '').toLocaleLowerCase('tr');
+        const platformAcik = $('#dagitSadecePlatform').is(':checked');
+        const platIds = $('.dagit-platform:checked').map(function () { return String(this.value); }).get();
+        let kaldirildi = false;
+        $('.dagit-sayfa-satir').each(function () {
+            const $s = $(this);
+            const pid = String($s.data('platform') || 0);
+            // Platform açıkken: seçim varsa yalnız o platformlar, yoksa platforma bağlı tüm formlar
+            const platUygun = !platformAcik || (platIds.length ? platIds.includes(pid) : pid !== '0');
+            const araUygun  = q === '' || String($s.data('ad')).indexOf(q) !== -1;
+            $s.toggleClass('d-none', !(platUygun && araUygun));
+            if (!platUygun) {
+                const $c = $s.find('.dagit-reklam-sayfa');
+                if ($c.prop('checked')) { $c.prop('checked', false); kaldirildi = true; }
+            }
+        });
+        if (kaldirildi) dagitReklamSayfaOzet();
     }
 
     function guncelleDagitOnizleme() {
@@ -3113,6 +3276,17 @@ $dagitLeadFormlari = $db->fetchAll("
         return `<i class="bi ${icon} ${cls}" style="font-size:1.15rem" title="${escapeHtml(title)}"></i>`;
     }
 
+    // Başvuruları Dağıt ile dağıtıldı mı? (son dağıtım tarihi dolu = dağıtılmış)
+    function dagitimCell(row) {
+        if (!row.SonDagitimTarihi) return '<span class="text-muted">-</span>';
+        const adet  = parseInt(row.DagitimSayisi, 10) || 1;
+        const title = `Son dağıtım: ${row.SonDagitimTarihi}`
+                    + (row.SonDagitan ? ` — ${row.SonDagitan}` : '')
+                    + ` (${adet} kez)`;
+        const rozet = adet > 1 ? `<span class="badge bg-primary ms-1" style="font-size:.65rem">${adet}</span>` : '';
+        return `<i class="bi bi-diagram-3-fill text-primary" style="font-size:1.15rem" title="${escapeHtml(title)}"></i>${rozet}`;
+    }
+
     // Excel'e indirildi mi? (son indirme tarihi dolu = indirilmiş)
     function excelIndirmeCell(row) {
         if (!row.SonExcelIndirmeTarihi) return '<span class="text-muted">-</span>';
@@ -3135,8 +3309,13 @@ $dagitLeadFormlari = $db->fetchAll("
         const mBadge = mAdet > 1
             ? ` <span class="badge bg-danger" title="Bu telefon numarası ${mAdet} başvuruda mükerrer"><i class="bi bi-exclamation-triangle-fill"></i> ${mAdet}x</span>`
             : '';
-        const kBadge = (row.KaraListeTur === 'gsm' || row.KaraListeTur === 'gsm_onek') ? karaListeBadge(row) : '';
-        return `<span class="mono tel-kopya" data-tel="${escapeHtml(kopya)}" title="Kopyalamak için tıkla" style="cursor:pointer">${escapeHtml(goster)}</span>${mBadge}${kBadge}`;
+        const karaListede = (row.KaraListeTur === 'gsm' || row.KaraListeTur === 'gsm_onek');
+        const kBadge = karaListede ? karaListeBadge(row) : '';
+        // Tıkla-ara (panel telefonu): header.php'deki santralAra() varsa gösterilir
+        const araBtn = typeof window.santralAra !== 'function' ? '' : (karaListede
+            ? ` <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-muted" disabled title="Kara listede, aranamaz"><i class="bi bi-telephone-x"></i></button>`
+            : ` <button type="button" class="btn btn-link btn-sm p-0 ms-1 tel-ara" data-tel="${escapeHtml(kopya)}" data-id="${parseInt(row.Basvurular_id, 10) || 0}" title="Ara"><i class="bi bi-telephone-outbound"></i></button>`);
+        return `<span class="mono tel-kopya" data-tel="${escapeHtml(kopya)}" title="Kopyalamak için tıkla" style="cursor:pointer">${escapeHtml(goster)}</span>${araBtn}${mBadge}${kBadge}`;
     }
 
     function karaListeBadge(row) {

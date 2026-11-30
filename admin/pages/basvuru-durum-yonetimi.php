@@ -6,6 +6,7 @@
 
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
+require_once __DIR__ . '/../includes/SantralAramaSonuc.php';
 requireAuth();
 
 $user = Auth::user();
@@ -72,6 +73,10 @@ function tabloConfig(string $type): ?array {
                 'tarih' => 'BasvuruIletisimDurum_TarihSecilir',
                 // "Kendisi": İletişim Geçmişi'ndeki kaydı yazan kullanıcı kendi kaydını düzenleyebilir
                 'kendisi' => 'BasvuruIletisimDurum_KendisiDegistirir',
+                // Panel telefonunda cevaplanmayan arama bu sonuç kodlarından biriyle bitince durum otomatik seçilir
+                'arama'   => 'BasvuruIletisimDurum_AramaSonuclari',
+                // "Ulaşılamadı sayılır": başvuru kıdemsiz agent dağıtım havuzuna girer
+                'ulasilamadi' => 'BasvuruIletisimDurum_UlasilamadiSayilir',
             ],
         ],
     ];
@@ -149,6 +154,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $order  = "t.{$c['kod']}";
                 } elseif ($type === 'iletisim') {
                     $select = "t.{$cfg['pk']} AS id, t.{$c['mesaj']} AS mesaj, t.{$c['renk']} AS renk, t.{$c['tarih']} AS tarih, t.{$c['kendisi']} AS kendisi, t.Durum AS aktif,
+                               t.{$c['arama']} AS arama, CAST(t.{$c['ulasilamadi']} AS INT) AS ulasilamadi,
                                (SELECT COUNT(*) FROM Basvurular b WHERE b.Basvurular_IletisimDurum_ID = t.{$cfg['pk']}) AS kullanim";
                     $order  = "t.{$c['mesaj']}";
                 } else {
@@ -172,6 +178,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     foreach ($list as &$satir) {
                         $satir['departmanlar'] = $eslesme[(int)$satir['id']] ?? [];
                         $satir['degistiren']   = $degistiren[(int)$satir['id']] ?? [];
+                        $satir['arama']        = array_map(fn($k) => SantralAramaSonuc::etiket($k), SantralAramaSonuc::listeyeCevir($satir['arama']));
                     }
                     unset($satir);
                 }
@@ -185,6 +192,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($row && $type === 'iletisim') {
                     $row['departmanlar'] = array_column(iletisimDepartmanlari($db, $id)[$id] ?? [], 'id');
                     $row['degistiren']   = array_column(iletisimDepartmanlari($db, $id, 'degistiren')[$id] ?? [], 'id');
+                    $row['arama']        = SantralAramaSonuc::listeyeCevir($row['BasvuruIletisimDurum_AramaSonuclari'] ?? '');
                 }
                 echo json_encode(['success' => true, 'data' => $row]);
                 break;
@@ -228,12 +236,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         echo json_encode(['success' => false, 'message' => 'Durum adı zorunludur']);
                         break;
                     }
+                    // Arama sonuçları: geçerli kodlar; bir kod yalnız bir aktif durumda olabilir (otomatik seçim belirsiz kalmasın)
+                    $aramaKodlari = array_values(array_unique(array_filter(
+                        array_map('strval', (array)($_POST['arama_sonuclari'] ?? [])),
+                        fn($k) => SantralAramaSonuc::gecerliMi($k)
+                    )));
+                    $cakisma = [];
+                    foreach ($aramaKodlari as $kod) {
+                        $baska = SantralAramaSonuc::durumBul($db, $kod);
+                        if ($baska && (int)$baska['id'] !== $id) {
+                            $cakisma[] = '"' . SantralAramaSonuc::etiket($kod) . '" → ' . $baska['ad'];
+                        }
+                    }
+                    if ($cakisma) {
+                        echo json_encode(['success' => false, 'message' => 'Arama sonucu başka bir durumda tanımlı: ' . implode(', ', $cakisma)]);
+                        break;
+                    }
                     $data = [
                         $c['mesaj'] => mb_substr($mesaj, 0, 100),
                         $c['renk']  => $renk,
                         $c['tarih'] => !empty($_POST['tarih_secilir']) ? 1 : 0,
                         // Değiştirebilen listesindeki "kendisi" seçeneği departman değil, bayraktır
                         $c['kendisi'] => in_array('kendisi', (array)($_POST['degistiren_departmanlar'] ?? []), true) ? 1 : 0,
+                        $c['arama']   => $aramaKodlari ? implode(',', $aramaKodlari) : null,
+                        $c['ulasilamadi'] => !empty($_POST['ulasilamadi_sayilir']) ? 1 : 0,
                         'Durum'     => !empty($_POST['aktif']) ? 1 : 0,
                     ];
                 } else {
@@ -698,6 +724,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             <th>Durum</th>
                                             <th>Seçebilen Departmanlar</th>
                                             <th title="İletişim Geçmişi'nde bu durumdaki kayıtları (durum + not) düzenleyebilen departmanlar; boşsa yalnız admin">Değiştirebilen Departmanlar</th>
+                                            <th title="Panel telefonunda cevaplanmayan arama bu sonuçla bitince durum otomatik seçilir. 'Kıdemsiz havuz' = başvuru kıdemsiz agent dağıtımına girer">Arama Sonucu</th>
                                             <th class="text-center" style="width:120px" title="Bu durum seçilince başvuru formunda tarih/saat alanı açılır ve zorunlu olur">Tarih/Saat</th>
                                             <th class="text-center" style="width:90px">Aktif</th>
                                             <th class="text-end" style="width:90px">Başvuru</th>
@@ -783,6 +810,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <?php endforeach; ?>
                             </select>
                         </div>
+                        <div class="col-md-12 only-iletisim">
+                            <label class="form-label">Arama Sonuçları <small class="text-muted">(panel telefonundan yapılan arama cevaplanmazsa bu durum otomatik yazılır; bir sonuç yalnız bir durumda olabilir)</small></label>
+                            <select class="form-select" id="f_arama_sonuclari" name="arama_sonuclari[]" multiple>
+                                <?php foreach (SantralAramaSonuc::KODLAR as $kod => [$etiket, $sip]): ?>
+                                <option value="<?= htmlspecialchars($kod) ?>"><?= htmlspecialchars($etiket) ?> (SIP <?= htmlspecialchars($sip) ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-md-12 only-iletisim">
+                            <div class="form-check form-switch">
+                                <input class="form-check-input" type="checkbox" role="switch" id="f_ulasilamadi" name="ulasilamadi_sayilir" value="1">
+                                <label class="form-check-label" for="f_ulasilamadi">Ulaşılamadı sayılır <small class="text-muted">(bu durumdaki başvurular kıdemsiz agent dağıtım havuzuna girer)</small></label>
+                            </div>
+                        </div>
                         <div class="col-md-6 only-iletisim">
                             <div class="form-check form-switch">
                                 <input class="form-check-input" type="checkbox" role="switch" id="f_tarih_secilir" name="tarih_secilir" value="1">
@@ -846,12 +887,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         tables.durum    = $('#durumTable').DataTable(dtConfig([[0, 'asc']], [2,3,4,6]));
         tables.surec    = $('#surecTable').DataTable(dtConfig([[0, 'asc']], [3,4,5,7]));
-        tables.iletisim = $('#iletisimTable').DataTable(dtConfig([[0, 'asc']], [1,2,3,4,8]));
+        tables.iletisim = $('#iletisimTable').DataTable(dtConfig([[0, 'asc']], [1,2,3,4,5,9]));
 
         // Modal içi çoklu seçim: custom.js'in otomatik init'i dropdownParent veremez → destroy + yeniden kur
-        ['#f_departmanlar', '#f_degistiren'].forEach(function (sec) {
+        ['#f_departmanlar', '#f_degistiren', '#f_arama_sonuclari'].forEach(function (sec) {
             if ($(sec).hasClass('select2-hidden-accessible')) $(sec).select2('destroy');
-            $(sec).select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#kayitModal'), placeholder: 'Herkes', allowClear: true });
+            $(sec).select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#kayitModal'),
+                             placeholder: sec === '#f_arama_sonuclari' ? 'Yok' : 'Herkes', allowClear: true });
         });
 
         loadStats();
@@ -990,10 +1032,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ? depRozet(row.degistiren, 'Yalnız admin') : '');
             const tarihAcik = Number(row.tarih) === 1 ? 'checked' : '';
             const kapali = permissions.canEdit ? '' : 'disabled';
+            const arama = (row.arama || []).map(a => `<span class="badge bg-light text-dark border me-1"><i class="bi bi-telephone-x"></i> ${escapeHtml(a)}</span>`).join('')
+                + (Number(row.ulasilamadi) === 1 ? '<span class="badge bg-warning text-dark me-1" title="Kıdemsiz agent dağıtım havuzuna girer">Kıdemsiz havuz</span>' : '');
             dt.row.add([
                 renkBadge(row.renk, row.mesaj),
                 dep,
                 degistiren,
+                arama || '<span class="text-muted">-</span>',
                 `<div class="form-check form-switch d-flex justify-content-center">
                     <input class="form-check-input tarih-toggle" type="checkbox" role="switch" data-id="${row.id}" ${tarihAcik} ${kapali}>
                     <label class="form-check-label"></label>
@@ -1068,8 +1113,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $('#f_api_kod').prop({ required: type === 'surec', readonly: false });
         $('#f_api_kod_not').text('Kayıttan sonra değiştirilemez.');
         $('.col-mesaj').toggleClass('col-md-8', type !== 'iletisim').toggleClass('col-md-12', type === 'iletisim');
-        $('#f_departmanlar, #f_degistiren').val(null).trigger('change');
+        $('#f_departmanlar, #f_degistiren, #f_arama_sonuclari').val(null).trigger('change');
         $('#f_aktif').prop('checked', true);
+        $('#f_ulasilamadi').prop('checked', false);
     }
 
     function setRenk(v) {
@@ -1112,6 +1158,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     const degistirenSecim = (d.degistiren || []).map(String);
                     if (Number(d.BasvuruIletisimDurum_KendisiDegistirir) === 1) degistirenSecim.unshift('kendisi');
                     $('#f_degistiren').val(degistirenSecim).trigger('change');
+                    $('#f_arama_sonuclari').val(d.arama || []).trigger('change');
+                    $('#f_ulasilamadi').prop('checked', Number(d.BasvuruIletisimDurum_UlasilamadiSayilir) === 1);
                     setRenk(d.BasvuruIletisimDurum_Renk);
                 } else {
                     $('#f_api_kod').val(d.BasvuruSurecDurum_id).prop({ required: false, readonly: true });

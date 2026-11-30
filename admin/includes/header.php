@@ -156,6 +156,193 @@ if (($user['departman_id'] ?? null) == 1 && isset($db)) {
             <!--end::Destek Bildirim Dropdown-->
             <?php endif; ?>
 
+            <?php
+            // Takım lideri: temsilci durum onay talepleri (onaycı departman SantralTemsilciDurumlari'ndan)
+            $_santralOnayci = false;
+            if (isset($user['kullanici_id'])) {
+                try {
+                    require_once __DIR__ . '/SantralTemsilciDurum.php';
+                    $_santralOnayci = (new SantralTemsilciDurum())->onayciDepartmanMi((int)($user['departman_id'] ?? 0));
+                } catch (Throwable $e) { error_log('[SantralDurum] header: ' . $e->getMessage()); }
+            }
+            ?>
+            <?php if ($_santralOnayci): ?>
+            <!--begin::Santral durum onayları-->
+            <li class="nav-item dropdown">
+                <a class="nav-link" data-bs-toggle="dropdown" href="#" id="santralOnayBtn" title="Temsilci durum onayları">
+                    <i class="bi bi-person-check"></i>
+                    <span class="navbar-badge badge text-bg-danger" id="santralOnayRozet" style="display:none;">0</span>
+                </a>
+                <div class="dropdown-menu dropdown-menu-lg dropdown-menu-end" style="min-width:340px;">
+                    <span class="dropdown-item dropdown-header"><i class="bi bi-person-check"></i> Durum onay talepleri</span>
+                    <div class="dropdown-divider"></div>
+                    <div id="santralOnayListe"><span class="dropdown-item text-muted small">Bekleyen talep yok</span></div>
+                    <a href="/admin/temsilci-durumlari" class="dropdown-item dropdown-footer"><i class="bi bi-broadcast me-1"></i>Canlı panele git</a>
+                </div>
+            </li>
+            <script>
+            (function () {
+                var bilinen = {}, ilk = true;
+                function api(veri) {
+                    return fetch('/admin/api/santral-durum.php', {
+                        method: 'POST', credentials: 'same-origin', body: new URLSearchParams(veri),
+                        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                    }).then(function (r) { return r.json(); });
+                }
+                function sure(sn) { return sn < 60 ? sn + ' sn' : Math.floor(sn / 60) + ' dk'; }
+                function bildir(m, tip) { if (window.showToast) showToast(m, tip); }
+                function ciz(liste) {
+                    var rozet = document.getElementById('santralOnayRozet');
+                    var kutu = document.getElementById('santralOnayListe');
+                    rozet.textContent = liste.length;
+                    rozet.style.display = liste.length ? '' : 'none';
+                    kutu.innerHTML = '';
+                    if (!liste.length) { kutu.innerHTML = '<span class="dropdown-item text-muted small">Bekleyen talep yok</span>'; return; }
+                    liste.forEach(function (t) {
+                        var d = document.createElement('div');
+                        d.className = 'dropdown-item small';
+                        d.style.whiteSpace = 'normal';
+                        var bas = document.createElement('div');
+                        bas.className = 'd-flex justify-content-between';
+                        var ad = document.createElement('strong'); ad.textContent = t.ad;
+                        var zaman = document.createElement('span'); zaman.className = 'text-muted'; zaman.textContent = sure(t.gecen_sn) + ' önce';
+                        bas.appendChild(ad); bas.appendChild(zaman);
+                        var durum = document.createElement('div');
+                        var rz = document.createElement('span');
+                        rz.className = 'badge text-bg-' + t.durum_renk;
+                        rz.textContent = t.durum_ad;
+                        durum.appendChild(rz);
+                        if (t.gunluk_dk) durum.appendChild(document.createTextNode(' bugün ' + t.bugun_dk + '/' + t.gunluk_dk + ' dk'));
+                        d.appendChild(bas); d.appendChild(durum);
+                        if (t.aciklama) { var n = document.createElement('div'); n.className = 'text-muted fst-italic'; n.textContent = '“' + t.aciklama + '”'; d.appendChild(n); }
+                        var btnler = document.createElement('div');
+                        btnler.className = 'd-flex gap-2 mt-1';
+                        btnler.innerHTML = '<button type="button" class="btn btn-success btn-sm flex-fill"><i class="bi bi-check-lg"></i> Onayla</button>'
+                                         + '<button type="button" class="btn btn-outline-danger btn-sm flex-fill"><i class="bi bi-x-lg"></i> Reddet</button>';
+                        btnler.children[0].onclick = function (e) { e.stopPropagation(); karar(t, true); };
+                        btnler.children[1].onclick = function (e) { e.stopPropagation(); karar(t, false); };
+                        d.appendChild(btnler);
+                        kutu.appendChild(d);
+                        kutu.appendChild(Object.assign(document.createElement('div'), { className: 'dropdown-divider' }));
+                    });
+                }
+                function karar(t, onay) {
+                    var gonder = function (not) {
+                        api({ action: 'karar', talep_id: t.id, onay: onay ? '1' : '0', not: not || '' }).then(function (d) {
+                            bildir(d.message, d.success ? 'success' : 'error');
+                            yukle();
+                        });
+                    };
+                    if (onay) { gonder(''); return; }
+                    if (window.Swal) {
+                        Swal.fire({ title: 'Reddetme gerekçesi', input: 'text', inputPlaceholder: 'İsteğe bağlı', showCancelButton: true,
+                                    confirmButtonText: 'Reddet', cancelButtonText: 'Vazgeç', confirmButtonColor: '#dc3545' })
+                            .then(function (r) { if (r.isConfirmed) gonder(r.value); });
+                    } else {
+                        var not = prompt('Reddetme gerekçesi (isteğe bağlı)');
+                        if (not !== null) gonder(not);
+                    }
+                }
+                function yukle() {
+                    api({ action: 'bekleyenler' }).then(function (d) {
+                        if (!d.success) return;
+                        var liste = d.talepler || [], yeni = {};
+                        liste.forEach(function (t) {
+                            yeni[t.id] = 1;
+                            if (!ilk && !bilinen[t.id]) bildir('Durum onayı: ' + t.ad + ' → ' + t.durum_ad, 'warning');
+                        });
+                        bilinen = yeni; ilk = false;
+                        ciz(liste);
+                    }).catch(function () {});
+                }
+                document.addEventListener('DOMContentLoaded', function () {
+                    yukle();
+                    setInterval(function () { if (!document.hidden) yukle(); }, 15000);
+                    document.addEventListener('visibilitychange', function () { if (!document.hidden) yukle(); });
+                });
+            })();
+            </script>
+            <!--end::Santral durum onayları-->
+            <?php endif; ?>
+
+            <?php if (isset($user['kullanici_id']) && !$_isImpersonating): ?>
+            <!--begin::Santral Telefonu (ayrı pencerede çalışır, durum BroadcastChannel ile gelir)-->
+            <style>
+                #santralTelefonBtn { position: relative; }
+                #santralTelefonNokta { position: absolute; top: 8px; right: 6px; width: 9px; height: 9px; border-radius: 50%; background: #adb5bd; border: 2px solid #fff; }
+                #santralTelefonNokta.bagli { background: #198754; }
+                #santralTelefonNokta.bekliyor { background: #ffc107; }
+                #santralTelefonNokta.hata { background: #dc3545; }
+                @keyframes santralCalma { 0%,100% { transform: rotate(0) } 25% { transform: rotate(15deg) } 75% { transform: rotate(-15deg) } }
+                #santralTelefonBtn.caliyor i { color: #198754; display: inline-block; animation: santralCalma .5s infinite; }
+            </style>
+            <li class="nav-item">
+                <a class="nav-link" href="#" id="santralTelefonBtn" title="Telefon: kapalı (açmak için tıklayın)">
+                    <i class="bi bi-telephone"></i>
+                    <span id="santralTelefonNokta"></span>
+                </a>
+            </li>
+            <script>
+            (function () {
+                var btn, nokta, kanal = 'BroadcastChannel' in window ? new BroadcastChannel('santral-telefon') : null;
+                var siniflar = { bagli: 'bagli', gorusme: 'bagli', caliyor: 'bekliyor', baglaniyor: 'bekliyor', hata: 'hata' };
+                var basliklar = { kapali: 'kapalı (açmak için tıklayın)', baglaniyor: 'bağlanıyor', bagli: 'hazır', hata: 'bağlanamadı', caliyor: 'gelen arama!', gorusme: 'görüşmede' };
+                function goster(d) {
+                    if (!btn) return;
+                    nokta.className = siniflar[d.durum] || '';
+                    // Bağlıyken nokta temsilci durumunun rengini alır (Hazır yeşil, Mola sarı, Dispo mavi...)
+                    var t = d.durum !== 'kapali' && d.durum !== 'hata' ? d.temsilci : null;
+                    nokta.style.background = t && t.renk ? 'var(--bs-' + t.renk + ')' : '';
+                    btn.classList.toggle('caliyor', d.durum === 'caliyor');
+                    btn.title = 'Telefon' + (d.dahili ? ' (' + d.dahili + ')' : '') + ': ' + (t ? t.ad : (basliklar[d.durum] || d.durum));
+                }
+                // Telefon penceresini aç/öne getir. Önce boş URL ile açılır: pencere zaten açıksa
+                // yeniden yüklenmez (görüşme düşmez). Dönüş: true = pencere yeni açıldı
+                function pencereAc() {
+                    var w = window.open('', 'santralTelefon', 'width=390,height=620');
+                    if (!w) { alert('Telefon penceresi açılamadı. Tarayıcının açılır pencere engelini kaldırın.'); return null; }
+                    var yeni = false;
+                    try { if (w.location.href === 'about:blank') { w.location.href = '/admin/telefon'; yeni = true; } } catch (x) {}
+                    w.focus();
+                    return yeni;
+                }
+
+                /**
+                 * Tıkla-ara: her sayfada kullanılabilir. santralAra('905321234567', { basvuruId: 123 })
+                 * basvuruId verilirse arama sonucu o başvurunun İletişim Geçmişi'ne yazılır.
+                 * Pencere yeni açılıyorsa numara bekletilir, telefon bağlanınca aranır.
+                 */
+                window.santralAra = function (numara, secenek) {
+                    var d = String(numara || '').replace(/\D/g, '');
+                    if (d.length >= 10) d = '90' + d.slice(-10); // TR numarası → 90XXXXXXXXXX
+                    if (!d) return;
+                    var basvuruId = parseInt((secenek || {}).basvuruId, 10) || 0;
+                    var yeni = pencereAc();
+                    if (yeni === null) return;
+                    if (yeni || !kanal) {
+                        localStorage.setItem('santralBekleyenArama', JSON.stringify({ numara: d, basvuruId: basvuruId, zaman: Date.now() }));
+                    } else {
+                        kanal.postMessage({ tip: 'ara', numara: d, basvuruId: basvuruId });
+                    }
+                };
+
+                document.addEventListener('DOMContentLoaded', function () {
+                    btn = document.getElementById('santralTelefonBtn');
+                    nokta = document.getElementById('santralTelefonNokta');
+                    btn.addEventListener('click', function (e) {
+                        e.preventDefault();
+                        pencereAc();
+                    });
+                    if (kanal) {
+                        kanal.onmessage = function (e) { if (e.data && e.data.tip === 'durum') goster(e.data); };
+                        kanal.postMessage({ tip: 'sor' });
+                    }
+                });
+            })();
+            </script>
+            <!--end::Santral Telefonu-->
+            <?php endif; ?>
+
             <!--begin::Fullscreen Toggle-->
             <li class="nav-item">
                 <a class="nav-link" href="#" data-lte-toggle="fullscreen">

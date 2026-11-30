@@ -5145,8 +5145,37 @@ function gorevVoipIslemler(array $params, $db): array
         'hesap'   => gorevVoipHesapGuncelle($params, $db),
         'harcama' => gorevVoipGunlukHarcama($params, $db),
         'bakiye'  => gorevVoipBakiyeKontrol($params, $db),
-        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye)", 'cikti' => ''],
+        'cdr'     => gorevVoipCdrEsitle($params, $db),
+        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye | cdr)", 'cikti' => ''],
     };
+}
+
+/**
+ * Santral CDR eşitleme (voip_islemler / islem=cdr): santral MariaDB cdr tablosundaki çağrıları
+ * SantralCagrilari'na yazar — panel telefonunun yazdıklarına linkedid + ses kaydı bağlanır, yazılmamış
+ * olanlar (temsilci çevrimdışı, kimsenin açmadığı gelen çağrı vb.) başvuruya kaydedilir.
+ * Parametreler: saat (geriye bakılacak süre, varsayılan 24), dry=1 (hiçbir şey yazmaz, planı çıktıya basar).
+ * Tekrar çalışması güvenlidir.
+ */
+function gorevVoipCdrEsitle(array $params, $db): array
+{
+    ob_start();
+    try {
+        require_once dirname(__DIR__) . '/admin/includes/SantralDahiliServisi.php';
+        require_once dirname(__DIR__) . '/admin/includes/SantralCagriServisi.php';
+        $saat = (int)($params['saat'] ?? 24) ?: 24;
+        $pdo  = (new SantralDahiliServisi($db))->santralPdo();
+        $kuru = !empty($params['dry']);
+        $s    = (new SantralCagriServisi($db))->cdrEsitle($pdo, $saat, $kuru);
+
+        foreach ($s['plan'] as $p) echo "{$p}\n";
+        foreach ($s['hatalar'] as $h) echo "HATA {$h}\n";
+        $ozet = ($kuru ? '[DRY] ' : '') . "CDR ({$saat} saat):{$s['islenen']} çağrı · {$s['eslesen']} panel kaydına bağlandı · "
+              . "{$s['eklenen']} yeni kayıt · {$s['atlanan']} atlandı" . ($s['hatalar'] ? ' · ' . count($s['hatalar']) . ' hata' : '');
+        return ['durum' => $s['hatalar'] ? 2 : 1, 'sonuc' => $ozet, 'cikti' => ob_get_clean()];
+    } catch (Throwable $e) {
+        return ['durum' => 2, 'sonuc' => 'CDR eşitleme hatası: ' . $e->getMessage(), 'cikti' => ob_get_clean()];
+    }
 }
 
 /**
