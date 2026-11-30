@@ -4,13 +4,9 @@
  * Portal Örnek Yazılım - MSSQL
  */
 
-// Saat dilimi burada set edilir: db.php her giriş noktasından (admin, api, webhook,
-// cron) yükleniyor. Önceden yalnız admin/auth.php ayarlıyordu; auth.php yüklemeyen
-// api/index.php UTC ile çalışıp tarih alanlarını 3 saat geri yazıyordu.
-if (!defined('APP_TIMEZONE')) {
-    define('APP_TIMEZONE', 'Europe/Istanbul');
-}
-date_default_timezone_set(APP_TIMEZONE);
+// Saat dilimi kodda ayarlanmaz: sunucu php.ini (PleskPHP83) date.timezone = Europe/Istanbul;
+// web (php-cgi) ve CLI / Plesk Cron aynı dosyayı okur. Tarih 3 saat kayarsa önce php.ini'yi kontrol edin
+// (Plesk güncellemesi / yeni PHP sürümünde UTC'ye dönebilir).
 
 class Database {
     private static $instance = null;

@@ -4,12 +4,7 @@
  * Portal Örnek Yazılım
  */
 
-// Uygulama genel timezone standardi (tek merkez)
-if (!defined('APP_TIMEZONE')) {
-    define('APP_TIMEZONE', 'Europe/Istanbul');
-}
-
-date_default_timezone_set(APP_TIMEZONE);
+// Saat dilimi kodda ayarlanmaz: sunucu php.ini (PleskPHP83) date.timezone = Europe/Istanbul (web + CLI ortak)
 
 // session_start() oncesi DB erisimi gerekir: oturum omru tanim_site_ayarlari'ndan okunur
 require_once __DIR__ . '/db.php';
