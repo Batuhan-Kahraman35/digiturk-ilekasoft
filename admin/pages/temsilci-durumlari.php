@@ -84,6 +84,8 @@ $tanimlarTum  = $db->fetchAll("
            SantralTemsilciDurumlari_Kod AS kod, Durum AS aktif
     FROM dbo.SantralTemsilciDurumlari ORDER BY SantralTemsilciDurumlari_Sira
 ");
+// Form etiketi bilgi ikonu (tooltip; stil: custom.css .bilgi-ikon / .bilgi-tooltip)
+$bilgi = fn(string $m): string => '<i class="bi bi-info-circle bilgi-ikon" data-bs-toggle="tooltip" data-bs-custom-class="bilgi-tooltip" data-bs-title="' . htmlspecialchars($m, ENT_QUOTES) . '"></i>';
 $RENKLER = ['success' => 'Yeşil', 'primary' => 'Mavi', 'info' => 'Açık mavi', 'warning' => 'Sarı',
             'danger' => 'Kırmızı', 'secondary' => 'Gri', 'dark' => 'Siyah'];
 // Otomatik geçiş kural kolonları (kaynak durum üzerinde: HareketsizDk + HareketsizHedef_ID, KilitHedef_ID) eklendi mi
@@ -727,26 +729,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <input type="hidden" name="id" id="t_id">
                     <div class="alert alert-secondary py-1 small d-none" id="t_korunanUyari"><i class="bi bi-lock"></i> Sistem durumu: kod, çağrı alma ve onay ayarları değiştirilemez.</div>
                     <div class="row g-3">
-                        <div class="col-md-6"><label class="form-label" for="t_ad">Ad <span class="text-danger">*</span></label><input type="text" class="form-control" id="t_ad" name="ad" maxlength="50" required></div>
-                        <div class="col-md-6"><label class="form-label" for="t_kod">Kod <span class="text-danger">*</span></label><input type="text" class="form-control font-monospace" id="t_kod" name="kod" maxlength="30" pattern="[a-z][a-z0-9_]{1,29}" placeholder="mola_sigara" required></div>
-                        <div class="col-md-4"><label class="form-label" for="t_renk">Renk</label>
+                        <div class="col-md-6"><label class="form-label" for="t_ad">Ad <span class="text-danger">*</span><?= $bilgi('Telefon penceresinde, canlı panelde ve raporlarda görünen ad (ör. Mola - Yemek).') ?></label><input type="text" class="form-control" id="t_ad" name="ad" maxlength="50" required></div>
+                        <div class="col-md-6"><label class="form-label" for="t_kod">Kod <span class="text-danger">*</span><?= $bilgi('Sistemin durumu tanıdığı benzersiz anahtar: küçük harf, rakam ve alt çizgi (ör. mola_yemek). Geçmiş kayıtlar ve otomatik kurallar bu koda bağlıdır; kaydettikten sonra değiştirmeyin. Sistem durumlarında değiştirilemez.') ?></label><input type="text" class="form-control font-monospace" id="t_kod" name="kod" maxlength="30" pattern="[a-z][a-z0-9_]{1,29}" placeholder="mola_sigara" required></div>
+                        <div class="col-md-4"><label class="form-label" for="t_renk">Renk<?= $bilgi('Durum rozetinin rengi; telefon penceresi, canlı panel ve durum geçmişinde bu renkle görünür.') ?></label>
                             <select class="form-select" id="t_renk" name="renk">
                                 <?php foreach ($RENKLER as $k => $a): ?><option value="<?= $k ?>"><?= $a ?></option><?php endforeach; ?>
                             </select></div>
-                        <div class="col-md-4"><label class="form-label" for="t_ikon">İkon <small class="text-muted">(bootstrap-icons)</small></label><input type="text" class="form-control font-monospace" id="t_ikon" name="ikon" placeholder="bi-cup-hot-fill"></div>
+                        <div class="col-md-4"><label class="form-label" for="t_ikon">İkon <small class="text-muted">(bootstrap-icons)</small><?= $bilgi('Bootstrap Icons adı (ör. bi-cup-hot-fill); icons.getbootstrap.com adresinden seçilir. Boşsa rozet ikonsuz görünür.') ?></label><input type="text" class="form-control font-monospace" id="t_ikon" name="ikon" placeholder="bi-cup-hot-fill"></div>
                         <div class="col-md-4"><label class="form-label">Önizleme</label><div><span class="badge fs-6" id="t_onizleme">—</span></div></div>
-                        <div class="col-md-4"><label class="form-label" for="t_azami">Azami süre (dk)</label><input type="number" min="1" class="form-control" id="t_azami" name="azami_dk" placeholder="Sınırsız"></div>
-                        <div class="col-md-4"><label class="form-label" for="t_gunluk">Günlük limit (dk)</label><input type="number" min="1" class="form-control" id="t_gunluk" name="gunluk_dk" placeholder="Sınırsız"></div>
-                        <div class="col-md-4"><label class="form-label" for="t_sira">Sıra</label><input type="number" class="form-control" id="t_sira" name="sira" value="0"></div>
-                        <div class="col-md-6"><label class="form-label" for="t_onay">Onaylayan departman</label>
+                        <div class="col-md-4"><label class="form-label" for="t_azami">Azami süre (dk)<?= $bilgi('Temsilci bu durumda tek seferde en fazla kaç dakika kalmalı. Aşılınca telefon penceresinde ve canlı panelde uyarı çıkar; durum kendiliğinden değişmez. Boş = sınırsız.') ?></label><input type="number" min="1" class="form-control" id="t_azami" name="azami_dk" placeholder="Sınırsız"></div>
+                        <div class="col-md-4"><label class="form-label" for="t_gunluk">Günlük limit (dk)<?= $bilgi('Bir temsilcinin bu durumda gün içinde toplam kaç dakika kalabileceği. Onay talebinde bugünkü kullanımla birlikte liderin önünde görünür. Boş = sınırsız.') ?></label><input type="number" min="1" class="form-control" id="t_gunluk" name="gunluk_dk" placeholder="Sınırsız"></div>
+                        <div class="col-md-4"><label class="form-label" for="t_sira">Sıra<?= $bilgi('Telefon penceresindeki durum listesinde ve tablolarda görünme sırası; küçük sayı üstte.') ?></label><input type="number" class="form-control" id="t_sira" name="sira" value="0"></div>
+                        <div class="col-md-6"><label class="form-label" for="t_onay">Onaylayan departman<?= $bilgi('Seçilirse temsilci bu duruma doğrudan geçemez, talep açar; talebi kendi birimindeki bu departmandan biri (yoksa admin) onaylar. Onay gerekmez = temsilci hemen geçer.') ?></label>
                             <select class="form-select" id="t_onay" name="onay_departman">
                                 <option value="">Onay gerekmez</option>
                                 <?php foreach ($departmanlar as $dp): ?><option value="<?= (int)$dp['id'] ?>"><?= htmlspecialchars($dp['ad']) ?></option><?php endforeach; ?>
                             </select></div>
                         <div class="col-md-6 d-flex flex-column justify-content-end gap-1">
-                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_cagri" name="cagri_alir" value="1"><label class="form-check-label" for="t_cagri">Çağrı alır</label></div>
-                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_beklet" name="kuyruk_beklet" value="1"><label class="form-check-label" for="t_beklet">Kuyrukta beklet</label></div>
-                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_aktif" name="aktif" value="1" checked><label class="form-check-label" for="t_aktif">Aktif</label></div>
+                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_cagri" name="cagri_alir" value="1"><label class="form-check-label" for="t_cagri">Çağrı alır<?= $bilgi('Açıksa bu durumdaki temsilcinin telefonu doğrudan gelen çağrıları alır ve temsilci arama yapabilir. Kapalıysa gelen çağrı meşgul döner (Cevapsız Gelen Çağrı olarak yazılır) ve arama yapılamaz.') ?></label></div>
+                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_beklet" name="kuyruk_beklet" value="1"><label class="form-check-label" for="t_beklet">Kuyrukta beklet<?= $bilgi('Açıksa temsilci bu durumdayken gelen arama gruplarının kuyrukları ona çağrı vermez (mola, Dispo gibi). Çağrı alan bir duruma geçince otomatik açılır.') ?></label></div>
+                            <div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="t_aktif" name="aktif" value="1" checked><label class="form-check-label" for="t_aktif">Aktif<?= $bilgi('Pasif durum telefon penceresindeki listede görünmez ve seçilemez; geçmiş kayıtlar korunur.') ?></label></div>
                         </div>
                         <?php if ($otoKolon): ?>
                         <!-- Otomatik geçiş kuralı: temsilci BU durumdayken bilgisayar başında değilse (Hazır ve elle seçilen durumlarda) -->
@@ -754,14 +756,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <div class="border rounded p-2 bg-body-tertiary">
                                 <div class="small fw-semibold mb-2"><i class="bi bi-robot"></i> Otomatik geçiş — temsilci bu durumdayken bilgisayar başında değilse</div>
                                 <div class="row g-2 align-items-end">
-                                    <div class="col-md-3"><label class="form-label small mb-0" for="t_hareketsiz">Hareketsiz kalırsa (dk)</label>
+                                    <div class="col-md-3"><label class="form-label small mb-0" for="t_hareketsiz">Hareketsiz kalırsa (dk)<?= $bilgi('Temsilci bu durumdayken fare ve klavye bu kadar dakika kullanılmazsa seçilen duruma otomatik geçilir. Geçeceği durum ile birlikte doldurulmalı. Boş = kapalı.') ?></label>
                                         <input type="number" min="1" max="240" class="form-control form-control-sm" id="t_hareketsiz" name="hareketsiz_dk" placeholder="Kapalı"></div>
-                                    <div class="col-md-4"><label class="form-label small mb-0" for="t_hareketsizHedef">→ Geçeceği durum</label>
+                                    <div class="col-md-4"><label class="form-label small mb-0" for="t_hareketsizHedef">→ Geçeceği durum<?= $bilgi('Hareketsizlik süresi dolunca geçilecek durum (yalnız elle seçilen, aktif durumlar). Temsilci bilgisayar başına dönünce otomatik geçişten önceki durumuna alınır.') ?></label>
                                         <select class="form-select form-select-sm" id="t_hareketsizHedef" name="hareketsiz_hedef">
                                             <option value="">— Kapalı —</option>
                                             <?php foreach ($otoHedefler as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['ad']) ?></option><?php endforeach; ?>
                                         </select></div>
-                                    <div class="col-md-5"><label class="form-label small mb-0" for="t_kilitHedef"><i class="bi bi-lock"></i> Ekran kilitlenirse hemen →</label>
+                                    <div class="col-md-5"><label class="form-label small mb-0" for="t_kilitHedef"><i class="bi bi-lock"></i> Ekran kilitlenirse hemen →<?= $bilgi('Temsilci ekranı kilitlediğinde (Win+L) beklemeden geçilecek durum. Kilit açılınca önceki duruma dönülür. Temsilcinin Telefonu Başlat sırasında tarayıcı iznini vermesi gerekir.') ?></label>
                                         <select class="form-select form-select-sm" id="t_kilitHedef" name="kilit_hedef">
                                             <option value="">— Kapalı —</option>
                                             <?php foreach ($otoHedefler as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['ad']) ?></option><?php endforeach; ?>

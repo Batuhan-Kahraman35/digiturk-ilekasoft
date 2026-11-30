@@ -261,3 +261,22 @@ table.dataTable {
 @media (prefers-color-scheme: dark) {
     /* Dark mode stilleri buraya eklenebilir */
 }
+/* ======================================
+   Form alanı bilgi ikonu (label yanında, üzerine gelince açıklama)
+   Kullanım: <i class="bi bi-info-circle bilgi-ikon" data-bs-toggle="tooltip"
+               data-bs-custom-class="bilgi-tooltip" data-bs-title="..."></i>
+   ====================================== */
+.bilgi-ikon {
+    color: var(--bs-secondary-color);
+    cursor: help;
+    font-size: .85em;
+    margin-left: .25rem;
+}
+.bilgi-ikon:hover { color: var(--bs-primary); }
+.bilgi-tooltip .tooltip-inner {
+    max-width: 340px;
+    text-align: left;
+    padding: .5rem .65rem;
+    font-size: .8125rem;
+    line-height: 1.4;
+}
