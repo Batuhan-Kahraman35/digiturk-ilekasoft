@@ -5146,8 +5146,32 @@ function gorevVoipIslemler(array $params, $db): array
         'harcama' => gorevVoipGunlukHarcama($params, $db),
         'bakiye'  => gorevVoipBakiyeKontrol($params, $db),
         'cdr'     => gorevVoipCdrEsitle($params, $db),
-        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye | cdr)", 'cikti' => ''],
+        'dahili'  => gorevVoipDahiliMutabakat($params, $db),
+        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye | cdr | dahili)", 'cikti' => ''],
     };
+}
+
+/**
+ * Santral dahili eşitlemesi (voip_islemler / islem=dahili): aktif her personelin dahilisi açılır ve
+ * santrale yeniden yazılır, pasifleşenlerinki kaldırılır, santraldeki yetim personel dahilileri silinir.
+ * Şifre değişmez (yalnız panel girişinde yenilenir). Parametre: dry=1 (hiçbir şey yazmaz, planı basar).
+ */
+function gorevVoipDahiliMutabakat(array $params, $db): array
+{
+    ob_start();
+    try {
+        require_once dirname(__DIR__) . '/admin/includes/SantralDahiliServisi.php';
+        $kuru = !empty($params['dry']);
+        $s = (new SantralDahiliServisi($db))->mutabakat(1, $kuru);
+
+        foreach ($s['plan'] as $p) echo "{$p}\n";
+        foreach ($s['hatalar'] as $h) echo "HATA {$h}\n";
+        $ozet = ($kuru ? '[DRY] ' : '') . "Dahili: {$s['aktif']} aktif personel · {$s['acilan']} yeni dahili · "
+              . "{$s['kaldirilan']} kaldırıldı · {$s['yetim']} yetim silindi" . ($s['hatalar'] ? ' · ' . count($s['hatalar']) . ' hata' : '');
+        return ['durum' => $s['hatalar'] ? 2 : 1, 'sonuc' => $ozet, 'cikti' => ob_get_clean()];
+    } catch (Throwable $e) {
+        return ['durum' => 2, 'sonuc' => 'Dahili eşitleme hatası: ' . $e->getMessage(), 'cikti' => ob_get_clean()];
+    }
 }
 
 /**

@@ -203,6 +203,62 @@ class SantralDahiliServisi
         return $this->senkron($kullaniciId, $kullaniciId, true);
     }
 
+    /**
+     * Gece eşitlemesi (cron voip_islemler / islem=dahili):
+     *   1) Aktif her personelin dahilisi açılır/santrale yeniden yazılır (şifre değişmez);
+     *      pasifleşen personelin dahilisi santralden kaldırılır. Hatalı kayıtlar da yeniden denenir.
+     *   2) Santralde olup panelde aktif karşılığı olmayan personel dahilileri (context=personel) silinir
+     *      (elle eklenmiş / silinmiş personelden kalan yetim endpoint). Hat endpoint'lerine dokunulmaz.
+     * @param bool $kuru true: hiçbir şey yazılmaz, yapılacaklar "plan" listesinde döner
+     * @return array aktif, acilan, kaldirilan, yetim, hatalar[], plan[]
+     */
+    public function mutabakat(int $islemYapan = 1, bool $kuru = false): array
+    {
+        $s = ['aktif' => 0, 'acilan' => 0, 'kaldirilan' => 0, 'yetim' => 0, 'hatalar' => [], 'plan' => []];
+
+        $kisiler = $this->db->fetchAll("
+            SELECT k.kullanici_id AS kid, LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad,
+                   CASE WHEN k.kullanici_durum = 1 THEN 1 ELSE 0 END AS aktif,
+                   d.SantralDahilileri_DahiliNo AS dahili, d.Durum AS dahili_durum, d.SantralDahilileri_SenkHata AS hata
+            FROM kullanicilar k
+            LEFT JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id
+            WHERE k.kullanici_durum = 1 OR d.Durum = 1
+            ORDER BY k.kullanici_id
+        ");
+        foreach ($kisiler as $p) {
+            $kid = (int)$p['kid'];
+            $aktif = (int)$p['aktif'] === 1;
+            if ($aktif) $s['aktif']++;
+            $ne = !$aktif ? 'KALDIR' : ($p['dahili'] === null ? 'AC' : 'YAZ');
+            if ($kuru) {
+                $s['plan'][] = "{$ne} {$kid} " . ($p['dahili'] ?? $this->dahiliNo($kid)) . " {$p['ad']}" . ($p['hata'] ? ' (hata: ' . mb_substr($p['hata'], 0, 60) . ')' : '');
+                if ($ne === 'AC') $s['acilan']++;
+                if ($ne === 'KALDIR') $s['kaldirilan']++;
+                continue;
+            }
+            $r = $this->senkron($kid, $islemYapan);
+            if (!$r['success']) { $s['hatalar'][] = "{$kid} {$p['ad']}: {$r['message']}"; continue; }
+            if ($ne === 'AC') $s['acilan']++;
+            if ($ne === 'KALDIR') $s['kaldirilan']++;
+        }
+
+        // Yetim personel endpoint'leri
+        $panelde = array_map(fn($r) => (string)$r['no'], $this->db->fetchAll(
+            "SELECT SantralDahilileri_DahiliNo AS no FROM SantralDahilileri WHERE Durum = 1"
+        ));
+        if ($kuru) { // kuru çalıştırmada açılacaklar da panelde sayılır
+            foreach ($kisiler as $p) if ((int)$p['aktif'] === 1) $panelde[] = $p['dahili'] ?? $this->dahiliNo((int)$p['kid']);
+        }
+        $santralde = $this->santralBaglan()->query("SELECT id FROM ps_endpoints WHERE context = 'personel'")->fetchAll(PDO::FETCH_COLUMN);
+        foreach (array_diff(array_map('strval', $santralde), $panelde) as $yetim) {
+            $s['yetim']++;
+            if ($kuru) { $s['plan'][] = "YETIM_SIL {$yetim}"; continue; }
+            try { $this->santralSil($yetim); }
+            catch (Throwable $e) { $s['hatalar'][] = "yetim {$yetim}: " . $e->getMessage(); }
+        }
+        return $s;
+    }
+
     private function durumYaz(int $kullaniciId, int $durum, ?string $hata, int $islemYapan, bool $senkOldu = true): void
     {
         $veri = [

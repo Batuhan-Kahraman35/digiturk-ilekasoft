@@ -115,6 +115,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $params[] = (int)$birimId;
             }
 
+            // Santral dahilisi filtresi: var (aktif) / yok / hata (son senkron başarısız)
+            $dahiliF = $_POST['dahili'] ?? '';
+            if ($dahiliF === 'var')  $whereConditions[] = "sd.Durum = 1 AND sd.SantralDahilileri_SenkHata IS NULL";
+            if ($dahiliF === 'yok')  $whereConditions[] = "(sd.SantralDahilileri_id IS NULL OR sd.Durum = 0)";
+            if ($dahiliF === 'hata') $whereConditions[] = "sd.SantralDahilileri_SenkHata IS NOT NULL";
+
             // Görünürlük yetki kısıtı (birim / kendi kaydı)
             uygulaGorunurlukKisiti($whereConditions, $params, $birimKisitli, $izinliBirimler, $kendiKisitli, $kullaniciId);
 
@@ -137,10 +143,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     d.departman_adi,
                     b.KullaniciBirim_Adi as birim_adi,
                     CONVERT(VARCHAR(19), k.kullanici_olusturma_tarihi, 120) as kullanici_olusturma_tarihi,
-                    CONVERT(VARCHAR(19), k.kullanici_son_giris_tarihi, 120) as kullanici_son_giris_tarihi
+                    CONVERT(VARCHAR(19), k.kullanici_son_giris_tarihi, 120) as kullanici_son_giris_tarihi,
+                    sd.SantralDahilileri_DahiliNo AS dahili_no,
+                    sd.Durum AS dahili_durum,
+                    sd.SantralDahilileri_SenkHata AS dahili_hata,
+                    CONVERT(VARCHAR(16), sd.SantralDahilileri_SonSenkTarihi, 120) AS dahili_senk
                 FROM kullanicilar k
                 LEFT JOIN kullanici_Departmanlar d ON k.kullanici_departman_id = d.departman_id
                 LEFT JOIN KullaniciBirim b ON k.kullanici_birim_id = b.KullaniciBirim_id
+                LEFT JOIN SantralDahilileri sd ON sd.SantralDahilileri_Kullanici_id = k.kullanici_id
                 WHERE $whereClause
                 ORDER BY k.kullanici_ad, k.kullanici_soyad
             ", $params);
@@ -458,6 +469,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $params[] = (int)$birimIdExcel;
             }
 
+            // Santral dahilisi filtresi (liste ile aynı)
+            $dahiliF = $_POST['dahili'] ?? '';
+            if ($dahiliF === 'var')  $whereConditions[] = "sd.Durum = 1 AND sd.SantralDahilileri_SenkHata IS NULL";
+            if ($dahiliF === 'yok')  $whereConditions[] = "(sd.SantralDahilileri_id IS NULL OR sd.Durum = 0)";
+            if ($dahiliF === 'hata') $whereConditions[] = "sd.SantralDahilileri_SenkHata IS NOT NULL";
+
             // Görünürlük yetki kısıtı (birim / kendi kaydı)
             uygulaGorunurlukKisiti($whereConditions, $params, $birimKisitli, $izinliBirimler, $kendiKisitli, $kullaniciId);
 
@@ -476,10 +493,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     CASE WHEN k.kullanici_durum = 1 THEN 'Aktif' WHEN k.kullanici_durum = 0 THEN 'Pasif' ELSE 'Belirsiz' END as durum_text,
                     d.departman_adi,
                     b.KullaniciBirim_Adi as birim_adi,
-                    CONVERT(VARCHAR(19), k.kullanici_olusturma_tarihi, 120) as kullanici_olusturma_tarihi
+                    CONVERT(VARCHAR(19), k.kullanici_olusturma_tarihi, 120) as kullanici_olusturma_tarihi,
+                    CASE WHEN sd.Durum = 1 THEN sd.SantralDahilileri_DahiliNo END AS dahili_no
                 FROM kullanicilar k
                 LEFT JOIN kullanici_Departmanlar d ON k.kullanici_departman_id = d.departman_id
                 LEFT JOIN KullaniciBirim b ON k.kullanici_birim_id = b.KullaniciBirim_id
+                LEFT JOIN SantralDahilileri sd ON sd.SantralDahilileri_Kullanici_id = k.kullanici_id
                 WHERE $whereClause
                 ORDER BY k.kullanici_ad, k.kullanici_soyad
             ", $params);
@@ -518,6 +537,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             echo '<th>TC Kimlik No</th>';
             echo '<th>Departman</th>';
             echo '<th>Birim</th>';
+            echo '<th>Dahili</th>';
             echo '<th>Doğum tarihi</th>';
             echo '<th>Maaş Tutarı</th>';
             echo '<th>Kayıt tarihi</th>';
@@ -537,6 +557,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo '<td>' . htmlspecialchars($k['kullanici_tc_kimlik_no'] ?? '') . '</td>';
                 echo '<td>' . htmlspecialchars($k['departman_adi'] ?? '') . '</td>';
                 echo '<td>' . htmlspecialchars($k['birim_adi'] ?? '') . '</td>';
+                echo '<td>' . htmlspecialchars($k['dahili_no'] ?? '') . '</td>';
                 echo '<td>' . htmlspecialchars($k['kullanici_dogum_tarihi'] ?? '') . '</td>';
                 echo '<td>' . ($k['kullanici_maas_tutari'] !== null ? number_format((float)$k['kullanici_maas_tutari'], 2, ',', '.') : '') . '</td>';
                 echo '<td>' . htmlspecialchars($k['kullanici_olusturma_tarihi'] ?? '') . '</td>';
@@ -752,7 +773,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <label class="form-label">T.C. Kimlik No</label>
                                         <input type="text" class="form-control" name="tc_kimlik_no" id="filter_tc_kimlik_no" placeholder="TC No..." maxlength="11">
                                     </div>
-                                    
+
+                                    <!-- Santral dahilisi -->
+                                    <div class="col-md-2">
+                                        <label class="form-label">Santral Dahilisi</label>
+                                        <select class="form-select" name="dahili" id="filter_dahili">
+                                            <option value="">Tümü</option>
+                                            <option value="var">Dahilisi var</option>
+                                            <option value="yok">Dahilisi yok</option>
+                                            <option value="hata">Senkron hatası</option>
+                                        </select>
+                                    </div>
+
                                     <!-- Butonlar -->
                                     <div class="col-md-12">
                                         <button type="submit" class="btn btn-primary">
@@ -794,6 +826,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <th>T.C. Kimlik No</th>
                                         <th>Departman</th>
                                         <th>Birim</th>
+                                        <th title="Santral dahili numarası; panel telefonu bununla bağlanır">Dahili</th>
                                         <th>Doğum tarihi</th>
                                         <th>Maaş Tutarı</th>
                                         <th>Durum</th>
@@ -900,12 +933,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (filters.tc_kimlik_no) {
                 $('#filter_tc_kimlik_no').val(filters.tc_kimlik_no);
             }
+            if (filters.dahili) {
+                $('#filter_dahili').val(filters.dahili);
+            }
 
             // Select2 güncelle
             setTimeout(() => {
                 $('#filter_departman_id').trigger('change.select2');
                 $('#filter_birim_id').trigger('change.select2');
                 $('#filter_durum').trigger('change.select2');
+                $('#filter_dahili').trigger('change.select2');
             }, 100);
         }
 
@@ -963,7 +1000,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     { data: 'departman_adi', defaultContent: '<span class="text-muted">-</span>' },
                     { data: 'birim_adi', defaultContent: '<span class="text-muted">-</span>' },
                     {
-                        data: 'kullanici_dogum_tarihi', 
+                        // Santral dahilisi: yeşil = santralde aktif, kırmızı = son senkron hatalı, gri = yok/pasif
+                        data: 'dahili_no',
+                        className: 'text-center',
+                        render: (data, type, row) => {
+                            if (type !== 'display') return data || '';
+                            if (!data || row.dahili_durum != 1) return '<span class="text-muted">-</span>';
+                            const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+                            if (row.dahili_hata) {
+                                return `<span class="badge bg-danger" title="${esc(row.dahili_hata)}"><i class="bi bi-exclamation-triangle"></i> ${esc(data)}</span>`;
+                            }
+                            return `<span class="badge bg-success" title="Son senkron: ${esc(row.dahili_senk || '-')}"><i class="bi bi-telephone"></i> ${esc(data)}</span>`;
+                        }
+                    },
+                    {
+                        data: 'kullanici_dogum_tarihi',
                         defaultContent: '<span class="text-muted">-</span>',
                         render: data => {
                             if (!data) return '<span class="text-muted">-</span>';
@@ -1142,7 +1193,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     birim_id: $('#filter_birim_id').val(),
                     tc_kimlik_no: $('#filter_tc_kimlik_no').val(),
                     durum: $('#filter_durum').val(),
-                    search: $('#filter_search').val()
+                    search: $('#filter_search').val(),
+                    dahili: $('#filter_dahili').val()
                 };
                 
                 Object.keys(currentfilters).forEach(key => {
@@ -1162,6 +1214,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#filter_departman_id').val('').trigger('change.select2');
                 $('#filter_birim_id').val('').trigger('change.select2');
                 $('#filter_durum').val('').trigger('change.select2');
+                $('#filter_dahili').val('').trigger('change.select2');
                 $('#filter_tc_kimlik_no').val('');
                 $('#filter_search').val('');
                 currentfilters = {};
