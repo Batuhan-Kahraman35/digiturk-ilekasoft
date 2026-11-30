@@ -3,7 +3,7 @@
  * Admin Panel - Gelen Arama Grupları (ACD kuyrukları)
  *
  * Grup = santralde bir kuyruk (queues.name = grup-<id>). Bağlı hat(lar)a gelen çağrı bu kuyruğa düşer
- * (hat → kuyruk eşlemesi ve dialplan: 3. aşama). Üyeler birim ve/veya personel; çözülmüş üye = aktif,
+ * (santral gelen_yonlendirme + dialplan [gelen-yonlendir]). Üyeler birim ve/veya personel; çözülmüş üye = aktif,
  * dahilisi olan personel. Kayıtta santrale hemen yazılır (SantralGelenGrupServisi), gece eşitlemesi
  * (voip_islemler / dahili) birim değişikliklerini yansıtır.
  * Temsilci "kuyrukta beklet" açık bir durumdaysa (Mola, Dispo, Çevrimdışı...) kuyruk ona çağrı vermez.
@@ -36,7 +36,7 @@ $servis = new SantralGelenGrupServisi($db);
 
 // Seçenekler (DB'den)
 $hatlar = $db->fetchAll("
-    SELECT h.VoIPHesaplar_id AS id, h.VoIPHesaplar_TelefonNo AS no, h.VoIPHesaplar_Aciklama AS aciklama
+    SELECT h.VoIPHesaplar_id AS id, h.VoIPHesaplar_TelefonNo AS no
     FROM VoIPHesaplar h WHERE h.Durum = 1 AND ISNULL(h.VoIPHesaplar_TelefonNo, '') <> ''
     ORDER BY h.VoIPHesaplar_TelefonNo
 ");
@@ -79,6 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $g['strateji_ad'] = SantralGelenGrupServisi::STRATEJILER[$g['strateji']] ?? $g['strateji'];
                     $g['uye_sayisi']  = count($servis->uyeler((int)$g['id']));
                     $g['kuyruk']      = SantralGelenGrupServisi::kuyrukAdi((int)$g['id']);
+                    $g['test_no']     = SantralGelenGrupServisi::testNo((int)$g['id']);
                 }
                 unset($g);
                 echo json_encode(['success' => true, 'data' => $gruplar], JSON_UNESCAPED_UNICODE);
@@ -320,7 +321,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <li><strong>Üyeler:</strong> birim seçilirse o birimdeki tüm aktif personel (birime yeni katılan gece eşitlemesinde eklenir), personel seçilirse yalnız o kişi. Dahilisi olmayan personel kuyruğa giremez.</li>
                         <li>Temsilci <strong>"kuyrukta beklet"</strong> açık bir durumdaysa (Mola, Dispo, Çevrimdışı… — temsilci-durumlari &gt; Durum Tanımları) kuyruk ona çağrı vermez.</li>
                         <li>Müsait üye yoksa ya da <strong>en fazla bekleme</strong> süresi dolarsa arayana "sizi en kısa sürede arayacağız" anonsu çalınır, çağrı Cevapsız Gelen Çağrı olarak başvuruya yazılır.</li>
-                        <li class="text-warning-emphasis">Hat → grup yönlendirmesi santral dialplan'ı güncellendikten sonra devreye girer (3. aşama); şimdilik gruplar ve üyelikler santrale yazılır.</li>
+                        <li><strong>Deneme:</strong> panel telefonundan grubun test numarasını arayın (grup 1 → <code>801</code>); çağrı hat kullanmadan doğrudan kuyruğa girer.</li>
+                        <li class="text-warning-emphasis">Bağlı hat santrale kayıtlı değilse (ör. hâlâ başka santralde çalışıyorsa) eşleme yazılır ama çağrı bu gruba gelmez; hat santrale taşındığında kendiliğinden devreye girer.</li>
                     </ul>
                 </div>
 
@@ -389,7 +391,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         <div class="col-md-12"><label class="form-label" for="g_hatlar">Bağlı hatlar <small class="text-muted">(bu numaralara gelen çağrı gruba düşer; bir hat yalnız bir grupta)</small></label>
                             <select class="form-select" id="g_hatlar" name="hatlar[]" multiple>
-                                <?php foreach ($hatlar as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['no'] . ($h['aciklama'] ? ' — ' . mb_substr(trim($h['aciklama']), 0, 40) : '')) ?></option><?php endforeach; ?>
+                                <?php foreach ($hatlar as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['no']) ?></option><?php endforeach; ?>
                             </select></div>
                         <div class="col-md-6"><label class="form-label" for="g_birimler">Üye birimler</label>
                             <select class="form-select" id="g_birimler" name="birimler[]" multiple>
@@ -462,7 +464,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!r.success) { showToast(r.message || 'Liste alınamadı', 'error'); return; }
             const satirlar = r.data.map(g => [
                 g.sira,
-                `<strong>${esc(g.ad)}</strong><div class="small text-muted font-monospace">${esc(g.kuyruk)}</div>`,
+                `<strong>${esc(g.ad)}</strong><div class="small text-muted font-monospace">${esc(g.kuyruk)}${g.test_no ? ' · test: ' + esc(g.test_no) : ''}</div>`,
                 rozetler(g.hatlar, 'info'),
                 rozetler(g.uye_tanimi, 'secondary'),
                 g.uye_sayisi,

@@ -7,7 +7,10 @@
  *   SantralGelenGrupUyeleri     →     queue_members   (interface = 'PJSIP/<dahili>')
  *     birim satırı: o birimdeki aktif, dahilisi olan tüm personel (yeni gelen gece eşitlemesinde eklenir)
  *     personel satırı: tek personel; ikisi birden eşleşirse düşük öncelik (penalty) geçerli
- *   SantralGelenGrupHatlari     →     (3. aşama) hat → kuyruk eşlemesi, dialplan
+ *   SantralGelenGrupHatlari     →     gelen_yonlendirme (did = '90XXXXXXXXXX' → kuyruk, maks_bekleme)
+ *     dialplan [gelen-yonlendir] REALTIME_FIELD ile okur; eşleme yoksa çağrı 'pilot' kuyruğuna düşer.
+ *     kimse_yok_anons kolonuna panel dokunmaz (4. aşama: ses dosyaları).
+ *   Test: dahiliden 8 + iki haneli grup no (grup 1 → 801) doğrudan kuyruğa girer.
  *
  * Kuyrukta bekletme: temsilci durumu SantralTemsilciDurumlari_KuyrukBeklet = 1 olan bir duruma geçince
  * tüm kuyruklarda paused = 1 (kuyruk ona çağrı vermez); Hazır'a dönünce 0. Durumu hiç açılmamış / çevrimdışı
@@ -42,6 +45,21 @@ final class SantralGelenGrupServisi
     public static function kuyrukAdi(int $grupId): string
     {
         return 'grup-' . $grupId;
+    }
+
+    /** Dahiliden kuyruğu doğrudan deneme numarası (dialplan personel: _8XX) */
+    public static function testNo(int $grupId): ?string
+    {
+        return $grupId > 0 && $grupId < 100 ? '8' . str_pad((string)$grupId, 2, '0', STR_PAD_LEFT) : null;
+    }
+
+    /** Hat numarasını santral DID biçimine çevirir: 90XXXXXXXXXX */
+    public static function did(?string $no): ?string
+    {
+        $d = preg_replace('/\D/', '', (string)$no);
+        if (strlen($d) === 11 && $d[0] === '0') $d = '9' . $d;
+        elseif (strlen($d) === 10) $d = '90' . $d;
+        return preg_match('/^90\d{10}$/', $d) ? $d : null;
     }
 
     private function pdo(): PDO
@@ -146,14 +164,60 @@ final class SantralGelenGrupServisi
                 }
             }
             $pdo->commit();
-            $this->durumYaz($grupId, null, $islemYapan);
-            return ['success' => true, 'message' => (int)$g['Durum'] === 1 ? count($uyeler) . ' üye santrale yazıldı.' : 'Pasif grup santralden kaldırıldı.', 'uye' => count($uyeler)];
+            $hat = $this->hatEsle($grupId, (int)$g['Durum'] === 1, (int)$g['SantralGelenGruplari_MaksBeklemeSn']);
+            $this->durumYaz($grupId, $hat['hata'], $islemYapan);
+            $mesaj = (int)$g['Durum'] === 1 ? count($uyeler) . ' üye, ' . $hat['n'] . ' hat santrale yazıldı.' : 'Pasif grup santralden kaldırıldı.';
+            if ($hat['hata']) $mesaj .= ' ' . $hat['hata'];
+            return ['success' => true, 'message' => $mesaj, 'uye' => count($uyeler)];
         } catch (Throwable $e) {
             if ($this->pdo && $this->pdo->inTransaction()) $this->pdo->rollBack();
             $hata = mb_substr('Santral: ' . $e->getMessage(), 0, 500);
             error_log("[SantralGelenGrup] grup={$grupId} {$hata}");
             $this->durumYaz($grupId, $hata, $islemYapan);
             return ['success' => false, 'message' => $hata, 'uye' => count($uyeler)];
+        }
+    }
+
+    /**
+     * Grubun hatlarını santral gelen_yonlendirme tablosuna yazar (kuyruk yazımından ayrı: hata kuyruğu bozmaz).
+     * @return array{n:int, hata:?string}
+     */
+    private function hatEsle(int $grupId, bool $aktif, int $maksBekleme): array
+    {
+        $ad = self::kuyrukAdi($grupId);
+        $didler = [];
+        if ($aktif) {
+            foreach ($this->db->fetchAll("
+                SELECT v.VoIPHesaplar_TelefonNo AS no
+                FROM SantralGelenGrupHatlari h
+                INNER JOIN VoIPHesaplar v ON v.VoIPHesaplar_id = h.SantralGelenGrupHatlari_VoIPHesaplar_id AND v.Durum = 1
+                WHERE h.SantralGelenGrupHatlari_Grup_id = ? AND h.Durum = 1
+            ", [$grupId]) as $r) {
+                if ($d = self::did($r['no'])) $didler[$d] = true;
+            }
+        }
+        $didler = array_keys($didler);
+        try {
+            $pdo = $this->pdo();
+            $pdo->beginTransaction();
+            if ($didler) {
+                $yer = implode(',', array_fill(0, count($didler), '?'));
+                $pdo->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk = ? AND did NOT IN ($yer)")->execute(array_merge([$ad], $didler));
+                $yaz = $pdo->prepare("
+                    INSERT INTO gelen_yonlendirme (did, kuyruk, maks_bekleme) VALUES (?, ?, ?)
+                    ON DUPLICATE KEY UPDATE kuyruk = VALUES(kuyruk), maks_bekleme = VALUES(maks_bekleme)
+                ");
+                foreach ($didler as $d) $yaz->execute([$d, $ad, max(10, $maksBekleme)]);
+            } else {
+                $pdo->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk = ?")->execute([$ad]);
+            }
+            $pdo->commit();
+            return ['n' => count($didler), 'hata' => null];
+        } catch (Throwable $e) {
+            if ($this->pdo && $this->pdo->inTransaction()) $this->pdo->rollBack();
+            $hata = mb_substr('Hat eşlemesi yazılamadı: ' . $e->getMessage(), 0, 500);
+            error_log("[SantralGelenGrup] grup={$grupId} {$hata}");
+            return ['n' => 0, 'hata' => $hata];
         }
     }
 
@@ -185,6 +249,19 @@ final class SantralGelenGrupServisi
             }
         } catch (Throwable $e) {
             $s['hatalar'][] = 'yetim kuyruk: ' . $e->getMessage();
+        }
+        try {
+            if ($aktif) {
+                $yer = implode(',', array_fill(0, count($aktif), '?'));
+                $st = $this->pdo()->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk LIKE 'grup-%' AND kuyruk NOT IN ($yer)");
+                $st->execute($aktif);
+            } else {
+                $st = $this->pdo()->prepare("DELETE FROM gelen_yonlendirme WHERE kuyruk LIKE 'grup-%'");
+                $st->execute();
+            }
+            $s['silinen'] += $st->rowCount();
+        } catch (Throwable $e) {
+            $s['hatalar'][] = 'yetim hat eşlemesi: ' . $e->getMessage();
         }
         return $s;
     }
