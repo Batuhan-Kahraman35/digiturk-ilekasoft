@@ -42,6 +42,7 @@ $hatlar = $db->fetchAll("
     ORDER BY h.VoIPHesaplar_TelefonNo
 ");
 $birimler   = $db->fetchAll("SELECT KullaniciBirim_id AS id, KullaniciBirim_Adi AS ad FROM KullaniciBirim WHERE Durum = 1 ORDER BY KullaniciBirim_Adi");
+$departmanlar = $db->fetchAll("SELECT departman_id AS id, departman_adi AS ad FROM dbo.Kullanici_Departmanlar WHERE departman_durum = 1 ORDER BY departman_adi");
 $personeller = $db->fetchAll("
     SELECT k.kullanici_id AS id, LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad, d.SantralDahilileri_DahiliNo AS dahili
     FROM Kullanicilar k LEFT JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id AND d.Durum = 1
@@ -91,7 +92,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                               FROM SantralGelenGrupUyeleri u
                               LEFT JOIN KullaniciBirim b ON b.KullaniciBirim_id = u.SantralGelenGrupUyeleri_Birim_id
                               LEFT JOIN Kullanicilar k   ON k.kullanici_id = u.SantralGelenGrupUyeleri_Kullanici_id
-                              WHERE u.SantralGelenGrupUyeleri_Grup_id = g.SantralGelenGruplari_id AND u.Durum = 1) AS uye_tanimi
+                              WHERE u.SantralGelenGrupUyeleri_Grup_id = g.SantralGelenGruplari_id AND u.Durum = 1) AS uye_tanimi,
+                           (SELECT STRING_AGG(dp.departman_adi, ', ') FROM SantralGelenGrupDepartmanlari gd
+                              INNER JOIN Kullanici_Departmanlar dp ON dp.departman_id = gd.SantralGelenGrupDepartmanlari_Departman_id
+                              WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = g.SantralGelenGruplari_id AND gd.Durum = 1) AS departmanlar
                     FROM SantralGelenGruplari g
                     WHERE " . implode(' AND ', $w) . "
                     ORDER BY g.SantralGelenGruplari_Sira, g.SantralGelenGruplari_Ad
@@ -139,6 +143,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     FROM SantralGelenGrupUyeleri WHERE SantralGelenGrupUyeleri_Grup_id = ? AND Durum = 1", [$id]);
                 $g['birimler']    = array_values(array_map('intval', array_filter(array_column($u, 'b'))));
                 $g['personeller'] = array_values(array_map('intval', array_filter(array_column($u, 'k'))));
+                $g['departmanlar'] = array_map('intval', array_column($db->fetchAll(
+                    "SELECT SantralGelenGrupDepartmanlari_Departman_id AS d FROM SantralGelenGrupDepartmanlari WHERE SantralGelenGrupDepartmanlari_Grup_id = ? AND Durum = 1", [$id]), 'd'));
                 echo json_encode(['success' => true, 'data' => $g], JSON_UNESCAPED_UNICODE);
                 exit;
             }
@@ -197,6 +203,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 foreach ($hatIdler as $h) if (!in_array($h, $gecerliHat, true)) throw new InvalidArgumentException('Geçersiz hat.');
                 $birimIdler = array_values(array_intersect($birimIdler, $gecerliBirim));
                 $kisiIdler  = array_values(array_intersect($kisiIdler, $gecerliKisi));
+                $depIdler   = array_values(array_intersect(array_unique(array_filter(array_map('intval', (array)($_POST['departmanlar'] ?? [])))),
+                                                           array_map('intval', array_column($departmanlar, 'id'))));
 
                 // Bir hat yalnız bir grupta
                 if ($hatIdler) {
@@ -250,6 +258,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $db->insert('SantralGelenGrupUyeleri', ['SantralGelenGrupUyeleri_Grup_id' => $id, 'SantralGelenGrupUyeleri_Kullanici_id' => $k,
                                                            'OlusturanKullanici' => $kid, 'Durum' => 1]);
                 }
+                $db->execute("DELETE FROM SantralGelenGrupDepartmanlari WHERE SantralGelenGrupDepartmanlari_Grup_id = ?", [$id]);
+                foreach ($depIdler as $d) {
+                    $db->insert('SantralGelenGrupDepartmanlari', ['SantralGelenGrupDepartmanlari_Grup_id' => $id, 'SantralGelenGrupDepartmanlari_Departman_id' => $d,
+                                                                 'OlusturanKullanici' => $kid, 'Durum' => 1]);
+                }
 
                 $r = $servis->senkron($id, $kid);
                 echo json_encode(['success' => true, 'santral' => $r,
@@ -272,6 +285,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$r['success']) throw new RuntimeException('Santralden kaldırılamadı, grup pasif yapıldı: ' . $r['message']);
                 $db->execute("DELETE FROM SantralGelenGrupHatlari WHERE SantralGelenGrupHatlari_Grup_id = ?", [$id]);
                 $db->execute("DELETE FROM SantralGelenGrupUyeleri WHERE SantralGelenGrupUyeleri_Grup_id = ?", [$id]);
+                $db->execute("DELETE FROM SantralGelenGrupDepartmanlari WHERE SantralGelenGrupDepartmanlari_Grup_id = ?", [$id]);
                 $db->execute("DELETE FROM SantralGelenGruplari WHERE SantralGelenGruplari_id = ?", [$id]);
                 echo json_encode(['success' => true, 'message' => 'Grup silindi.'], JSON_UNESCAPED_UNICODE);
                 exit;
@@ -591,11 +605,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <select class="form-select" id="g_hatlar" name="hatlar[]" multiple>
                                 <?php foreach ($hatlar as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['no']) ?></option><?php endforeach; ?>
                             </select></div>
-                        <div class="col-md-6"><label class="form-label" for="g_birimler">Üye birimler<?= $bilgi('Seçilen birimdeki tüm aktif ve dahilisi olan personel kuyruğa girer. Birime sonradan katılan kişi gece eşitlemesinde otomatik eklenir, ayrılan çıkarılır.') ?></label>
+                        <div class="col-md-4"><label class="form-label" for="g_birimler">Üye birimler<?= $bilgi('Seçilen birimdeki aktif ve dahilisi olan personel kuyruğa girer (Departmanlar seçiliyse yalnız o departmanlardakiler). Birime sonradan katılan kişi gece eşitlemesinde otomatik eklenir, ayrılan çıkarılır.') ?></label>
                             <select class="form-select" id="g_birimler" name="birimler[]" multiple>
                                 <?php foreach ($birimler as $b): ?><option value="<?= (int)$b['id'] ?>"><?= htmlspecialchars($b['ad']) ?></option><?php endforeach; ?>
                             </select></div>
-                        <div class="col-md-6"><label class="form-label" for="g_personeller">Üye personel<?= $bilgi('Birimden bağımsız, tek tek eklenen kişiler. Dahilisi olmayan personel kuyruğa giremez. Hem birimden hem buradan eklenen kişi bir kez sayılır.') ?></label>
+                        <div class="col-md-4"><label class="form-label" for="g_departmanlar">Departmanlar <small class="text-muted">(boş = tümü)</small><?= $bilgi('Seçilen birimlerin içinden yalnız bu departmanlardaki personel kuyruğa girer (ör. Victory + Agent: BackOffice ve Takım Lideri çağrı almaz). Boşsa birimin tüm departmanları girer. Üye personel alanından tek tek eklenen kişiler bu filtreden etkilenmez.') ?></label>
+                            <select class="form-select" id="g_departmanlar" name="departmanlar[]" multiple>
+                                <?php foreach ($departmanlar as $dp): ?><option value="<?= (int)$dp['id'] ?>"><?= htmlspecialchars($dp['ad']) ?></option><?php endforeach; ?>
+                            </select></div>
+                        <div class="col-md-4"><label class="form-label" for="g_personeller">Üye personel<?= $bilgi('Birimden bağımsız, tek tek eklenen kişiler. Dahilisi olmayan personel kuyruğa giremez. Hem birimden hem buradan eklenen kişi bir kez sayılır.') ?></label>
                             <select class="form-select" id="g_personeller" name="personeller[]" multiple>
                                 <?php foreach ($personeller as $p): ?><option value="<?= (int)$p['id'] ?>"><?= htmlspecialchars($p['ad'] . ($p['dahili'] ? ' (' . $p['dahili'] . ')' : ' — dahili yok')) ?></option><?php endforeach; ?>
                             </select></div>
@@ -711,7 +729,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 g.sira,
                 `<strong>${esc(g.ad)}</strong><div class="small text-muted font-monospace">${esc(g.kuyruk)}${g.test_no ? ' · test: ' + esc(g.test_no) : ''}</div>`,
                 rozetler(g.hatlar, 'info'),
-                rozetler(g.uye_tanimi, 'secondary'),
+                rozetler(g.uye_tanimi, 'secondary') + (g.departmanlar ? '<div class="mt-1">' + rozetler(g.departmanlar, 'light border text-dark') + '</div>' : ''),
                 g.uye_sayisi,
                 esc(g.strateji_ad),
                 `${g.calma} sn / ${g.maks_bekleme} sn`,
@@ -736,7 +754,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const kuyruk = { acik: '<span class="badge text-bg-success">Çağrı alır</span>', bekliyor: '<span class="badge text-bg-warning">Beklemede</span>',
                              yok: '<span class="badge text-bg-secondary" title="Santrale henüz yazılmadı">Yazılmadı</span>' };
             $('#uyeListe').html(r.data.map(u => `<tr><td>${esc(u.ad)}</td><td class="font-monospace">${esc(u.dahili)}</td>
-                <td>${u.kaynak === 'birim' ? 'Birim: ' + esc(u.birim || '') : 'Personel'}</td>
+                <td>${u.kaynak === 'birim' ? 'Birim: ' + esc(u.birim || '') : 'Personel'}${u.departman ? ' <span class="text-muted">· ' + esc(u.departman) + '</span>' : ''}</td>
                 <td><span class="badge text-bg-${esc(u.renk)}">${esc(u.durum)}</span></td><td>${kuyruk[u.kuyruk] || ''}</td></tr>`).join(''));
         }, 'json');
     }
@@ -744,7 +762,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     function grupAc(id) {
         $('#grupForm')[0].reset();
         $('#g_id').val(id || '');
-        ['#g_hatlar', '#g_birimler', '#g_personeller'].forEach(s => secimKur(s, []));
+        ['#g_hatlar', '#g_birimler', '#g_departmanlar', '#g_personeller'].forEach(s => secimKur(s, []));
         SES_ALANLARI.forEach(s => secimKur(s, '0'));
         secimKur('#g_strateji', 'leastrecent');
         $('#uyeAlan').toggleClass('d-none', !id);
@@ -763,6 +781,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#g_aktif').prop('checked', g.Durum == 1);
             secimKur('#g_hatlar', g.hatlar.map(String));
             secimKur('#g_birimler', g.birimler.map(String));
+            secimKur('#g_departmanlar', g.departmanlar.map(String));
             secimKur('#g_personeller', g.personeller.map(String));
             secimKur('#g_karsilama', String(g.SantralGelenGruplari_KarsilamaSes_ID || '0'));
             secimKur('#g_bekleme', String(g.SantralGelenGruplari_BeklemeSes_ID || '0'));
@@ -870,7 +889,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $(document).ready(function () {
         grupModal = new bootstrap.Modal(document.getElementById('grupModal'));
         // Modal select'leri: custom.js'in otomatik init'i dropdownParent veremez → destroy + yeniden kur
-        ['#g_strateji', '#g_hatlar', '#g_birimler', '#g_personeller'].concat(SES_ALANLARI).forEach(function (sec) {
+        ['#g_strateji', '#g_hatlar', '#g_birimler', '#g_departmanlar', '#g_personeller'].concat(SES_ALANLARI).forEach(function (sec) {
             if ($(sec).hasClass('select2-hidden-accessible')) $(sec).select2('destroy');
             $(sec).select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#grupModal'), placeholder: 'Seçiniz', closeOnSelect: !$(sec).prop('multiple') });
         });

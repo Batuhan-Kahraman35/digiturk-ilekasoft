@@ -5,7 +5,8 @@
  * Panel (MSSQL)                      Santral (MariaDB realtime)
  *   SantralGelenGruplari        →     queues          (name = 'grup-<id>')
  *   SantralGelenGrupUyeleri     →     queue_members   (interface = 'PJSIP/<dahili>')
- *     birim satırı: o birimdeki aktif, dahilisi olan tüm personel (yeni gelen gece eşitlemesinde eklenir)
+ *     birim satırı: o birimdeki aktif, dahilisi olan tüm personel (yeni gelen gece eşitlemesinde eklenir);
+ *       SantralGelenGrupDepartmanlari doluysa yalnız o departmanlardakiler (boşsa tüm departmanlar)
  *     personel satırı: tek personel; ikisi birden eşleşirse düşük öncelik (penalty) geçerli
  *   SantralGelenGrupHatlari     →     gelen_yonlendirme (did = '90XXXXXXXXXX' → kuyruk, maks_bekleme)
  *     dialplan [gelen-yonlendir] REALTIME_FIELD ile okur; eşleme yoksa çağrı 'pilot' kuyruğuna düşer.
@@ -104,7 +105,7 @@ final class SantralGelenGrupServisi
 
     /**
      * Grubun çözülmüş üyeleri: aktif, dahilisi olan personel.
-     * @return array<int, array{kid:int, dahili:string, ad:string, oncelik:int, kaynak:string, birim:?string}>
+     * @return array<int, array{kid:int, dahili:string, ad:string, oncelik:int, kaynak:string, birim:?string, departman:?string}>
      */
     public function uyeler(int $grupId): array
     {
@@ -113,14 +114,20 @@ final class SantralGelenGrupServisi
                    LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad,
                    u.SantralGelenGrupUyeleri_Oncelik AS oncelik,
                    CASE WHEN u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL THEN 'personel' ELSE 'birim' END AS kaynak,
-                   b.KullaniciBirim_Adi AS birim
+                   b.KullaniciBirim_Adi AS birim, dp.departman_adi AS departman
             FROM SantralGelenGrupUyeleri u
             INNER JOIN Kullanicilar k
                     ON k.kullanici_id = u.SantralGelenGrupUyeleri_Kullanici_id
                     OR (u.SantralGelenGrupUyeleri_Birim_id IS NOT NULL AND k.kullanici_birim_id = u.SantralGelenGrupUyeleri_Birim_id)
             INNER JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id AND d.Durum = 1
             LEFT JOIN KullaniciBirim b ON b.KullaniciBirim_id = k.kullanici_birim_id
+            LEFT JOIN Kullanici_Departmanlar dp ON dp.departman_id = k.kullanici_departman_id
             WHERE u.SantralGelenGrupUyeleri_Grup_id = ? AND u.Durum = 1 AND k.kullanici_durum = 1
+              -- departman filtresi yalnız birimden gelenlere: tek tek eklenen personel her zaman girer, filtre boşsa tüm departmanlar
+              AND (u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL
+                   OR NOT EXISTS (SELECT 1 FROM SantralGelenGrupDepartmanlari gd WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = u.SantralGelenGrupUyeleri_Grup_id AND gd.Durum = 1)
+                   OR k.kullanici_departman_id IN (SELECT gd.SantralGelenGrupDepartmanlari_Departman_id FROM SantralGelenGrupDepartmanlari gd
+                                                   WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = u.SantralGelenGrupUyeleri_Grup_id AND gd.Durum = 1))
             ORDER BY ad
         ", [$grupId]);
         $uyeler = [];
@@ -128,7 +135,7 @@ final class SantralGelenGrupServisi
             $kid = (int)$s['kid'];
             if (!isset($uyeler[$kid]) || (int)$s['oncelik'] < $uyeler[$kid]['oncelik']) {
                 $uyeler[$kid] = ['kid' => $kid, 'dahili' => (string)$s['dahili'], 'ad' => $s['ad'],
-                                 'oncelik' => (int)$s['oncelik'], 'kaynak' => $s['kaynak'], 'birim' => $s['birim']];
+                                 'oncelik' => (int)$s['oncelik'], 'kaynak' => $s['kaynak'], 'birim' => $s['birim'], 'departman' => $s['departman']];
             }
         }
         return $uyeler;
@@ -346,7 +353,6 @@ final class SantralGelenGrupServisi
         } catch (Throwable $e) {
             return null;
         }
-        $bitis = ['CONNECT', 'ABANDON', 'EXITWITHTIMEOUT', 'EXITEMPTY', 'EXITWITHKEY'];
         $kacan = ['ABANDON', 'EXITWITHTIMEOUT', 'EXITEMPTY', 'EXITWITHKEY'];
         $q = [];
         $bos = fn() => ['bekleyen' => 0, 'en_uzun_sn' => 0, 'gorusmede' => 0, 'musait' => 0, 'uye' => 0,
