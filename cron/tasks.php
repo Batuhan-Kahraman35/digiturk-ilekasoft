@@ -1012,6 +1012,11 @@ function gorevIrisRapor(array $params, $db): array
 
 function gorevVoipHesapGuncelle(array $params, $db): array
 {
+    // Devre dışı (v2.51.2): hatlar voip-hesaplari sayfasından elle yönetilir. Sippy açıklama alanı
+    // SIP şifresi taşıdığından senkron şifreyi görünür Aciklama kolonuna geri yazıyordu.
+    // Zamanlayıcı yanlışlıkla açılsa da hiçbir şey yazmaz.
+    return ['durum' => 2, 'sonuc' => 'VoIP hesap senkronu devre dışı: hatlar panelden elle yönetiliyor.', 'cikti' => ''];
+
     ob_start();
     set_time_limit(120);
 

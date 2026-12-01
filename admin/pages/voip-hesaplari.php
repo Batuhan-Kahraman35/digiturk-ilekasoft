@@ -8,160 +8,6 @@ require_once __DIR__ . '/../includes/PageAuth.php';
 
 requireAuth();
 
-// ─── Sippy Softswitch Senkronizasyon ──────────────────────────────────────────
-function sippyCurl(string $url, array $post = [], string $cookieFile = '', string $referer = '', bool $follow = true): array
-{
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => $follow,
-        CURLOPT_HEADER         => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_TIMEOUT        => 30,
-        CURLOPT_COOKIEJAR      => $cookieFile,
-        CURLOPT_COOKIEFILE     => $cookieFile,
-        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-    ]);
-    if ($referer) curl_setopt($ch, CURLOPT_REFERER, $referer);
-    if ($post) {
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($post));
-    }
-    $raw     = curl_exec($ch);
-    $code    = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $hdrSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-    $final   = curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
-    curl_close($ch);
-    preg_match('/^Location:\s*(.+)$/mi', substr($raw, 0, $hdrSize), $m);
-    return ['body' => substr($raw, $hdrSize), 'code' => $code, 'final' => $final, 'location' => trim($m[1] ?? '')];
-}
-
-function sippySync(array $kanal, $db): array
-{
-    $baseUrl    = rtrim($kanal['Entegrasyonlar_BaseURL'], '/');
-    $hesapYolu  = trim($kanal['EntegrasyonKanallari_Instance'], '/');
-    $loginUrl   = "{$baseUrl}/{$hesapYolu}/account.php";
-    $accountUrl = "{$baseUrl}/{$hesapYolu}/accounts.php";
-    $postUrl    = "{$baseUrl}/main.php";
-    $cookieFile = sys_get_temp_dir() . '/sippy_' . md5($kanal['EntegrasyonKanallari_id']) . '.txt';
-    $kanalId    = (int)$kanal['EntegrasyonKanallari_id'];
-
-    if (file_exists($cookieFile)) unlink($cookieFile);
-
-    // Login
-    sippyCurl($loginUrl, [], $cookieFile);
-    $login = sippyCurl($postUrl, [
-        'acct_type' => 'customer',
-        'login_page' => '',
-        'username'  => $kanal['EntegrasyonKanallari_Kullanici'],
-        'password'  => $kanal['EntegrasyonKanallari_Sifre'],
-        'Login'     => 'Login',
-    ], $cookieFile, $loginUrl, false);
-
-    $loc = $login['location'];
-    $loginOk = ($login['code'] >= 301 && $login['code'] <= 302
-        && strpos($loc, 'index.php') === false
-        && strpos($loc, 'account.php') === false
-        && $loc !== '');
-
-    if (!$loginOk) {
-        return ['success' => false, 'message' => "Login başarısız: {$kanal['EntegrasyonKanallari_KanalAdi']}"];
-    }
-
-    // Session'ı oturuma bağla
-    $afterUrl = str_starts_with($loc, 'http') ? $loc : "{$baseUrl}/" . ltrim($loc, '/');
-    sippyCurl($afterUrl, [], $cookieFile, $postUrl);
-
-    // Accounts sayfasını çek
-    $resp = sippyCurl($accountUrl, [], $cookieFile, $afterUrl);
-    if ($resp['final'] !== $accountUrl) {
-        return ['success' => false, 'message' => "Hesaplar sayfası alınamadı: {$kanal['EntegrasyonKanallari_KanalAdi']}"];
-    }
-
-    // Tablo parse: en fazla satırlı tabloyu seç
-    preg_match_all('/<table[^>]*>(.*?)<\/table>/is', $resp['body'], $tblM);
-    $hesapTabloHtml = '';
-    $enCok = 0;
-    foreach ($tblM[1] as $tbl) {
-        preg_match_all('/<tr[^>]*>/i', $tbl, $trm);
-        if (count($trm[0]) > $enCok && count($trm[0]) >= 5) {
-            $enCok = count($trm[0]);
-            $hesapTabloHtml = $tbl;
-        }
-    }
-
-    $hesaplar = [];
-    if ($hesapTabloHtml) {
-        preg_match_all('/<tr[^>]*>(.*?)<\/tr>/is', $hesapTabloHtml, $rowM);
-        foreach ($rowM[1] as $rIdx => $row) {
-            if ($rIdx === 0) continue;
-            preg_match_all('/<t[dh][^>]*>(.*?)<\/t[dh]>/is', $row, $cellM);
-            $ham  = $cellM[1];
-            // &nbsp; decode sonrası U+00A0 olur, trim() onu silmez (açıklamada şifre var: sonda NBSP kalınca SIP 401)
-            $hcr  = array_map(fn($c) => trim(str_replace("\u{00A0}", ' ', strip_tags(html_entity_decode($c, ENT_QUOTES | ENT_HTML5, 'UTF-8')))), $ham);
-            if (empty(array_filter($hcr))) continue;
-
-            if (count($hcr) >= 7) {
-                $durumHam = $ham[0] ?? '';
-                $telefon  = preg_replace('/\D/', '', $hcr[1]);
-                $aciklama = $hcr[2];
-            } else {
-                $durumHam = '';
-                $telefon  = preg_replace('/\D/', '', $hcr[0]);
-                $aciklama = $hcr[1] ?? '';
-            }
-
-            if (strlen($telefon) < 10) continue;
-
-            if (stripos($durumHam, 'block') !== false || stripos($durumHam, 'blok') !== false) {
-                $durum = 'bloke';
-            } elseif (stripos($aciklama, 'BLOKE') !== false) {
-                $durum = 'bloke';
-            } elseif (stripos($durumHam, 'disabled') !== false || stripos($durumHam, 'inactive') !== false) {
-                $durum = 'pasif';
-            } else {
-                $durum = 'aktif';
-            }
-
-            $hesaplar[] = ['telefon' => $telefon, 'aciklama' => $aciklama ?: null, 'durum' => $durum];
-        }
-    }
-
-    // Upsert
-    $simdi   = date('Y-m-d H:i:s');
-    $eklenen = $guncellenen = 0;
-
-    foreach ($hesaplar as $h) {
-        $mevcut = $db->fetchOne(
-            "SELECT VoIPHesaplar_id FROM VoIPHesaplar WHERE VoIPHesaplar_Kanal_id = ? AND VoIPHesaplar_TelefonNo = ?",
-            [$kanalId, $h['telefon']]
-        );
-        if ($mevcut) {
-            $db->query(
-                "UPDATE VoIPHesaplar SET VoIPHesaplar_Aciklama=?, VoIPHesaplar_HesapDurum=?,
-                 VoIPHesaplar_SonSenkTarihi=?, GuncelleyenKullanici=?, GuncellemeTarihi=?
-                 WHERE VoIPHesaplar_id=?",
-                [$h['aciklama'], $h['durum'], $simdi, $kanalId, $simdi, $mevcut['VoIPHesaplar_id']]
-            );
-            $guncellenen++;
-        } else {
-            $db->query(
-                "INSERT INTO VoIPHesaplar (VoIPHesaplar_Kanal_id, VoIPHesaplar_TelefonNo,
-                 VoIPHesaplar_Aciklama, VoIPHesaplar_HesapDurum, VoIPHesaplar_SonSenkTarihi,
-                 OlusturanKullanici, OlusturmaTarihi, GuncelleyenKullanici, GuncellemeTarihi, Durum)
-                 VALUES (?,?,?,?,?,1,?,1,?,1)",
-                [$kanalId, $h['telefon'], $h['aciklama'], $h['durum'], $simdi, $simdi, $simdi]
-            );
-            $eklenen++;
-        }
-    }
-
-    if (file_exists($cookieFile)) unlink($cookieFile);
-
-    return ['success' => true, 'eklenen' => $eklenen, 'guncellenen' => $guncellenen, 'toplam' => count($hesaplar)];
-}
-
 $user = Auth::user();
 $db   = Database::getInstance();
 
@@ -284,7 +130,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         v.VoIPHesaplar_Aciklama,
                         v.VoIPHesaplar_HesapDurum,
                         v.Durum,
-                        CONVERT(VARCHAR(19), v.VoIPHesaplar_SonSenkTarihi, 120) as SonSenkTarihi,
+                        CASE WHEN ISNULL(v.VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
+                        CONVERT(VARCHAR(19), v.GuncellemeTarihi, 120) as GuncellemeTarihi,
                         k.EntegrasyonKanallari_KanalAdi,
                         e.Entegrasyonlar_Adi as OperatorAdi,
                         (SELECT STRING_AGG(kb.KullaniciBirim_Adi, ', ')
@@ -307,7 +154,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $bk = ''; $bp = [];
                 if ($birimKisitli) {
                     if (empty($izinliBirimler)) {
-                        echo json_encode(['success' => true, 'data' => ['toplam'=>0,'aktif'=>0,'bloke'=>0,'pasif'=>0,'son_senk'=>null]]);
+                        echo json_encode(['success' => true, 'data' => ['toplam'=>0,'aktif'=>0,'bloke'=>0,'pasif'=>0]]);
                         break;
                     }
                     [$wK, $pK] = voipBirimKisitWhere($izinliBirimler);
@@ -319,52 +166,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'aktif'  => $db->fetchOne("SELECT COUNT(*) as c FROM VoIPHesaplar v WHERE v.VoIPHesaplar_HesapDurum = 'aktif' AND v.Durum = 1$bk", $bp)['c'] ?? 0,
                     'bloke'  => $db->fetchOne("SELECT COUNT(*) as c FROM VoIPHesaplar v WHERE v.VoIPHesaplar_HesapDurum = 'bloke' AND v.Durum = 1$bk", $bp)['c'] ?? 0,
                     'pasif'  => $db->fetchOne("SELECT COUNT(*) as c FROM VoIPHesaplar v WHERE v.VoIPHesaplar_HesapDurum NOT IN ('aktif','bloke') AND v.Durum = 1$bk", $bp)['c'] ?? 0,
-                    'son_senk' => $db->fetchOne("SELECT CONVERT(VARCHAR(19), MAX(v.VoIPHesaplar_SonSenkTarihi), 120) as t FROM VoIPHesaplar v WHERE 1=1$bk", $bp)['t'] ?? null,
                 ];
                 echo json_encode(['success' => true, 'data' => $stats]);
                 break;
             }
 
-            case 'sync_voip':
-                if (!$permissions['can_edit']) {
-                    echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']);
-                    break;
-                }
-                $kanallar = $db->fetchAll("
-                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_KanalAdi,
-                           k.EntegrasyonKanallari_Host, k.EntegrasyonKanallari_Instance,
-                           k.EntegrasyonKanallari_Kullanici, k.EntegrasyonKanallari_Sifre,
-                           e.Entegrasyonlar_BaseURL
+            // VoIP kanalları (modal) — hesabı olmayan kanallar da gelir
+            case 'kanal_tum':
+                $liste = $db->fetchAll("
+                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_KanalAdi, e.Entegrasyonlar_Adi
                     FROM EntegrasyonKanallari k
                     INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
                     WHERE e.Entegrasyonlar_Tip = 'voip' AND k.Durum = 1 AND e.Durum = 1
-                      AND ISNULL(k.EntegrasyonKanallari_Kullanici, '') <> '' AND ISNULL(k.EntegrasyonKanallari_Instance, '') <> ''
+                    ORDER BY e.Entegrasyonlar_Adi, k.EntegrasyonKanallari_KanalAdi
                 ");
-
-                if (!$kanallar) {
-                    echo json_encode(['success' => false, 'message' => 'Aktif VoIP kanalı bulunamadı.']);
-                    break;
-                }
-
-                $sonuclar = [];
-                $toplamEklenen = $toplamGuncellenen = 0;
-
-                foreach ($kanallar as $k) {
-                    $sonuc = sippySync($k, $db);
-                    $sonuclar[] = array_merge($sonuc, ['kanal' => $k['EntegrasyonKanallari_KanalAdi']]);
-                    if ($sonuc['success']) {
-                        $toplamEklenen     += $sonuc['eklenen'];
-                        $toplamGuncellenen += $sonuc['guncellenen'];
-                    }
-                }
-
-                echo json_encode([
-                    'success'     => true,
-                    'eklenen'     => $toplamEklenen,
-                    'guncellenen' => $toplamGuncellenen,
-                    'detay'       => $sonuclar,
-                ]);
+                echo json_encode(['success' => true, 'data' => $liste]);
                 break;
+
+            // Şifre hiçbir zaman istemciye gönderilmez; yalnız kayıtlı olup olmadığı döner
+            case 'hesap_get': {
+                if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
+                $id  = (int)($_POST['id'] ?? 0);
+                $row = $db->fetchOne("
+                    SELECT VoIPHesaplar_id, VoIPHesaplar_Kanal_id, VoIPHesaplar_TelefonNo, VoIPHesaplar_Aciklama,
+                           VoIPHesaplar_HesapDurum,
+                           CASE WHEN ISNULL(VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar
+                    FROM VoIPHesaplar WHERE VoIPHesaplar_id = ?", [$id]);
+                echo json_encode($row ? ['success' => true, 'data' => $row] : ['success' => false, 'message' => 'Hesap bulunamadı.']);
+                break;
+            }
+
+            case 'hesap_kaydet': {
+                if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
+                $id       = (int)($_POST['id'] ?? 0);
+                $kanalId  = (int)($_POST['kanal_id'] ?? 0);
+                $telefon  = preg_replace('/\D/', '', (string)($_POST['telefon'] ?? ''));
+                $aciklama = trim((string)($_POST['aciklama'] ?? ''));
+                $durum    = (string)($_POST['hesap_durum'] ?? 'aktif');
+                $sifre    = (string)($_POST['sip_sifre'] ?? '');
+                $sifreSil = ($_POST['sifre_sil'] ?? '') === '1';
+
+                if (!in_array($durum, ['aktif', 'bloke', 'pasif'], true)) $durum = 'aktif';
+                if (strlen($telefon) === 10) $telefon = '90' . $telefon;
+                if (strlen($telefon) === 11 && $telefon[0] === '0') $telefon = '9' . $telefon;
+                if (!$kanalId || strlen($telefon) !== 12) {
+                    echo json_encode(['success' => false, 'message' => 'Kanal ve 12 haneli numara (90XXXXXXXXXX) zorunludur.']); break;
+                }
+                $kanalOk = $db->fetchOne("
+                    SELECT k.EntegrasyonKanallari_id FROM EntegrasyonKanallari k
+                    INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
+                    WHERE k.EntegrasyonKanallari_id = ? AND e.Entegrasyonlar_Tip = 'voip'", [$kanalId]);
+                if (!$kanalOk) { echo json_encode(['success' => false, 'message' => 'Geçersiz VoIP kanalı.']); break; }
+
+                $cift = $db->fetchOne("SELECT VoIPHesaplar_id FROM VoIPHesaplar WHERE VoIPHesaplar_TelefonNo = ? AND VoIPHesaplar_id <> ?", [$telefon, $id]);
+                if ($cift) { echo json_encode(['success' => false, 'message' => 'Bu numara zaten kayıtlı.']); break; }
+
+                $now  = date('Y-m-d H:i:s');
+                $veri = [
+                    'VoIPHesaplar_Kanal_id'   => $kanalId,
+                    'VoIPHesaplar_TelefonNo'  => $telefon,
+                    'VoIPHesaplar_Aciklama'   => $aciklama !== '' ? mb_substr($aciklama, 0, 255) : null,
+                    'VoIPHesaplar_HesapDurum' => $durum,
+                    'GuncelleyenKullanici'    => $user['kullanici_id'],
+                    'GuncellemeTarihi'        => $now,
+                ];
+                // Şifre: boş gelirse dokunulmaz, "sil" işaretliyse temizlenir
+                if ($sifreSil)        $veri['VoIPHesaplar_SipSifre'] = null;
+                elseif ($sifre !== '') $veri['VoIPHesaplar_SipSifre'] = mb_substr($sifre, 0, 255);
+
+                if ($id) {
+                    $db->update('VoIPHesaplar', $veri, ['VoIPHesaplar_id' => $id]);
+                    $mesaj = 'Hesap güncellendi.';
+                } else {
+                    $veri += ['OlusturanKullanici' => $user['kullanici_id'], 'OlusturmaTarihi' => $now, 'Durum' => 1];
+                    $db->insert('VoIPHesaplar', $veri);
+                    $mesaj = 'Hesap eklendi.';
+                }
+                echo json_encode(['success' => true, 'message' => $mesaj]);
+                break;
+            }
 
             case 'kanal_select':
                 $liste = $db->fetchAll("
@@ -559,11 +439,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
 
-                <!-- Son Senkronizasyon -->
-                <div class="alert alert-secondary py-2 mb-3" id="son-senk-bilgi" style="display:none">
-                    <i class="bi bi-arrow-repeat"></i> Son senkronizasyon: <strong id="son-senk-tarih"></strong>
-                </div>
-
                 <!-- Filtre -->
                 <div class="card card-primary card-outline mb-3">
                     <div class="card-header">
@@ -613,7 +488,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <div class="card">
                     <div class="card-header">
                         <h3 class="card-title">Hesap Listesi</h3>
-                        <div class="card-tools"></div>
+                        <div class="card-tools">
+                            <?php if ($permissions['can_edit']): ?>
+                            <button class="btn btn-primary btn-sm" onclick="hesapAc(0)"><i class="bi bi-plus-circle"></i> Yeni Hat</button>
+                            <?php endif; ?>
+                        </div>
                     </div>
                     <div class="card-body">
                         <table id="tblHesaplar" class="table table-bordered table-striped table-hover">
@@ -626,8 +505,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <th>Açıklama</th>
                                     <th>Birim</th>
                                     <th>Hesap Durumu</th>
-                                    <th>Son Senkronizasyon</th>
-                                    <th class="text-end" style="width:180px">İşlemler</th>
+                                    <th>SIP Şifre</th>
+                                    <th>Son Güncelleme</th>
+                                    <th class="text-end" style="width:220px">İşlemler</th>
                                 </tr>
                             </thead>
                             <tbody></tbody>
@@ -640,6 +520,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </main>
 
     <?php include __DIR__ . '/../includes/footer.php'; ?>
+</div>
+
+<!-- Hat Ekle / Düzenle Modal -->
+<div class="modal fade" id="hesapModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title" id="hesapModalBaslik"><i class="bi bi-telephone-plus"></i> Yeni Hat</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="h_id" value="0">
+                <div class="mb-3">
+                    <label class="form-label">Operatör / Kanal <span class="text-danger">*</span></label>
+                    <select class="form-select" id="h_kanal"><option value="">— Kanal seçin —</option></select>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Telefon No <span class="text-danger">*</span></label>
+                    <input type="text" class="form-control" id="h_telefon" placeholder="90XXXXXXXXXX" maxlength="20">
+                    <div class="form-text">0 ile veya 10 hane girilirse 90 önekine çevrilir.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Açıklama</label>
+                    <input type="text" class="form-control" id="h_aciklama" maxlength="255">
+                    <div class="form-text text-danger"><i class="bi bi-exclamation-triangle"></i> Bu alan listelerde herkese görünür; şifre yazmayın.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Hesap Durumu</label>
+                    <select class="form-select" id="h_durum">
+                        <option value="aktif">Aktif</option>
+                        <option value="bloke">Bloke</option>
+                        <option value="pasif">Pasif</option>
+                    </select>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label">SIP Şifre <span class="badge text-bg-success d-none" id="h_sifre_var"><i class="bi bi-lock"></i> kayıtlı</span></label>
+                    <input type="password" class="form-control" id="h_sifre" autocomplete="new-password" placeholder="Değiştirmek için yazın">
+                    <div class="form-text">Kayıtlı şifre gösterilmez. Boş bırakılırsa değişmez.</div>
+                </div>
+                <div class="form-check form-switch d-none" id="h_sifre_sil_kutu">
+                    <input class="form-check-input" type="checkbox" role="switch" id="h_sifre_sil" name="h_sifre_sil" value="1">
+                    <label class="form-check-label" for="h_sifre_sil">Kayıtlı şifreyi sil</label>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> Vazgeç</button>
+                <button type="button" class="btn btn-primary" id="btnHesapKaydet"><i class="bi bi-check-circle"></i> Kaydet</button>
+            </div>
+        </div>
+    </div>
 </div>
 
 <!-- Teslim Et Modal -->
@@ -737,14 +667,18 @@ const pageUrl = '<?= $_SERVER['PHP_SELF'] ?>';
 const canEdit = <?= $permissions['can_edit'] ? 'true' : 'false' ?>;
 let dtHesaplar;
 let birimListesi = [];
-let teslimModal, iadeModal;
+let teslimModal, iadeModal, hesapModal;
+let kanalTum = null;
 
 $(document).ready(function () {
     $('.select2-basic').select2({ theme: 'bootstrap-5', width: '100%' });
     teslimModal = new bootstrap.Modal(document.getElementById('teslimModal'));
     iadeModal   = new bootstrap.Modal(document.getElementById('iadeModal'));
+    hesapModal  = new bootstrap.Modal(document.getElementById('hesapModal'));
     $('#btnTeslimKaydet').on('click', teslimKaydet);
     $('#btnIadeKaydet').on('click', iadeKaydet);
+    $('#btnHesapKaydet').on('click', hesapKaydet);
+    $('#h_durum').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#hesapModal') });
 
     statsYukle();
     kanalSelectDoldur();
@@ -759,10 +693,6 @@ function statsYukle() {
         $('#stat-aktif').text(r.data.aktif);
         $('#stat-bloke').text(r.data.bloke);
         $('#stat-pasif').text(r.data.pasif);
-        if (r.data.son_senk) {
-            $('#son-senk-tarih').text(r.data.son_senk);
-            $('#son-senk-bilgi').show();
-        }
     });
 }
 
@@ -820,7 +750,8 @@ function hesapListele() {
                 <td><small>${htmlEncode(v.VoIPHesaplar_Aciklama || '-')}</small></td>
                 <td>${birimBadges(v.Birimler)}</td>
                 <td>${durumBadge(v.VoIPHesaplar_HesapDurum)}</td>
-                <td><small>${v.SonSenkTarihi || '-'}</small></td>
+                <td>${parseInt(v.SifreVar) ? '<span class="text-success" title="Kayıtlı"><i class="bi bi-lock-fill"></i></span>' : '<span class="text-muted">-</span>'}</td>
+                <td><small>${v.GuncellemeTarihi || '-'}</small></td>
                 <td class="text-end">${islemlerCell(v)}</td>
             </tr>`);
         });
@@ -837,16 +768,92 @@ function hesapListele() {
 
 function islemlerCell(v) {
     if (!canEdit) return '<span class="text-muted">-</span>';
-    // Bloke hesaplarda hiçbir işlem yapılamaz
-    if (String(v.VoIPHesaplar_HesapDurum).toLowerCase() === 'bloke') {
-        return '<span class="text-muted small"><i class="bi bi-slash-circle"></i> Bloke</span>';
-    }
     const id  = parseInt(v.VoIPHesaplar_id);
     const tel = htmlEncode(v.VoIPHesaplar_TelefonNo);
-    if (v.Birimler) {
-        return `<button class="btn btn-sm btn-warning" onclick="iadeAc(${id}, '${tel}')"><i class="bi bi-box-arrow-up"></i> İade Al</button>`;
+    const duzenle = `<button class="btn btn-sm btn-outline-primary me-1" title="Düzenle" onclick="hesapAc(${id})"><i class="bi bi-pencil"></i></button>`;
+    // Bloke hesaplarda teslim/iade yapılamaz (düzenleme serbest)
+    if (String(v.VoIPHesaplar_HesapDurum).toLowerCase() === 'bloke') {
+        return duzenle + '<span class="text-muted small"><i class="bi bi-slash-circle"></i> Bloke</span>';
     }
-    return `<button class="btn btn-sm btn-success" onclick="teslimAc(${id}, '${tel}')"><i class="bi bi-box-arrow-in-down"></i> Teslim Et</button>`;
+    if (v.Birimler) {
+        return duzenle + `<button class="btn btn-sm btn-warning" onclick="iadeAc(${id}, '${tel}')"><i class="bi bi-box-arrow-up"></i> İade Al</button>`;
+    }
+    return duzenle + `<button class="btn btn-sm btn-success" onclick="teslimAc(${id}, '${tel}')"><i class="bi bi-box-arrow-in-down"></i> Teslim Et</button>`;
+}
+
+// ===== Hat Ekle / Düzenle =====
+function kanalModalKur(seciliId, sonra) {
+    const kur = function () {
+        const $sel = $('#h_kanal');
+        if ($sel.hasClass('select2-hidden-accessible')) $sel.select2('destroy');
+        $sel.find('option:not(:first)').remove();
+        kanalTum.forEach(function (k) {
+            $sel.append(`<option value="${k.EntegrasyonKanallari_id}">${htmlEncode(k.Entegrasyonlar_Adi)} — ${htmlEncode(k.EntegrasyonKanallari_KanalAdi)}</option>`);
+        });
+        $sel.val(seciliId ? String(seciliId) : (kanalTum.length === 1 ? String(kanalTum[0].EntegrasyonKanallari_id) : ''));
+        $sel.select2({ theme: 'bootstrap-5', width: '100%', placeholder: '— Kanal seçin —', dropdownParent: $('#hesapModal') });
+        sonra();
+    };
+    if (kanalTum) return kur();
+    $.post(pageUrl, { action: 'kanal_tum' }, function (r) {
+        kanalTum = (r && r.success) ? r.data : [];
+        kur();
+    });
+}
+
+function hesapAc(id) {
+    $('#h_id').val(id);
+    $('#h_sifre').val('');
+    $('#h_sifre_sil').prop('checked', false);
+    if (!id) {
+        $('#hesapModalBaslik').html('<i class="bi bi-telephone-plus"></i> Yeni Hat');
+        $('#h_telefon, #h_aciklama').val('');
+        $('#h_durum').val('aktif').trigger('change');
+        $('#h_sifre_var, #h_sifre_sil_kutu').addClass('d-none');
+        kanalModalKur(0, () => hesapModal.show());
+        return;
+    }
+    $.post(pageUrl, { action: 'hesap_get', id: id }, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        const d = r.data;
+        $('#hesapModalBaslik').html('<i class="bi bi-pencil"></i> Hat Düzenle');
+        $('#h_telefon').val(d.VoIPHesaplar_TelefonNo);
+        $('#h_aciklama').val(d.VoIPHesaplar_Aciklama || '');
+        $('#h_durum').val(d.VoIPHesaplar_HesapDurum || 'aktif').trigger('change');
+        const sifreVar = parseInt(d.SifreVar) === 1;
+        $('#h_sifre_var, #h_sifre_sil_kutu').toggleClass('d-none', !sifreVar);
+        kanalModalKur(d.VoIPHesaplar_Kanal_id, () => hesapModal.show());
+    });
+}
+
+function hesapKaydet() {
+    const veri = {
+        action     : 'hesap_kaydet',
+        id         : $('#h_id').val(),
+        kanal_id   : $('#h_kanal').val(),
+        telefon    : $('#h_telefon').val(),
+        aciklama   : $('#h_aciklama').val(),
+        hesap_durum: $('#h_durum').val(),
+        sip_sifre  : $('#h_sifre').val(),
+        sifre_sil  : $('#h_sifre_sil').is(':checked') ? '1' : '0',
+    };
+    if (!veri.kanal_id) { Swal.fire('Uyarı', 'Lütfen kanal seçin.', 'warning'); return; }
+    if (!veri.telefon)  { Swal.fire('Uyarı', 'Lütfen telefon numarası girin.', 'warning'); return; }
+
+    const $btn = $('#btnHesapKaydet').prop('disabled', true);
+    $.post(pageUrl, veri, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        $('#h_sifre').val('');
+        hesapModal.hide();
+        Swal.fire('Başarılı', r.message, 'success');
+        statsYukle();
+        kanalSelectDoldur();
+        hesapListele();
+    }).fail(function () {
+        Swal.fire('Hata', 'Sunucuya bağlanılamadı.', 'error');
+    }).always(function () {
+        $btn.prop('disabled', false);
+    });
 }
 
 function bugunStr() {
