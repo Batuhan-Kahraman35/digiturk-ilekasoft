@@ -98,7 +98,8 @@ function sippySync(array $kanal, $db): array
             if ($rIdx === 0) continue;
             preg_match_all('/<t[dh][^>]*>(.*?)<\/t[dh]>/is', $row, $cellM);
             $ham  = $cellM[1];
-            $hcr  = array_map(fn($c) => trim(strip_tags(html_entity_decode($c))), $ham);
+            // &nbsp; decode sonrası U+00A0 olur, trim() onu silmez (açıklamada şifre var: sonda NBSP kalınca SIP 401)
+            $hcr  = array_map(fn($c) => trim(str_replace("\u{00A0}", ' ', strip_tags(html_entity_decode($c, ENT_QUOTES | ENT_HTML5, 'UTF-8')))), $ham);
             if (empty(array_filter($hcr))) continue;
 
             if (count($hcr) >= 7) {

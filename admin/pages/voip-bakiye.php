@@ -132,7 +132,7 @@ function sippyBakiyeSync(array $kanal, $db): array
             $satirlar = [];
             foreach ($rowM[1] as $row) {
                 preg_match_all('/<t[dh][^>]*>(.*?)<\/t[dh]>/is', $row, $cellM);
-                $hcr = array_map(fn($c) => trim(strip_tags(html_entity_decode($c))), $cellM[1]);
+                $hcr = array_map(fn($c) => trim(str_replace("\u{00A0}", ' ', strip_tags(html_entity_decode($c, ENT_QUOTES | ENT_HTML5, 'UTF-8')))), $cellM[1]);
                 if (array_filter($hcr)) $satirlar[] = $hcr;
             }
             if (count($satirlar) > $enCok && count($satirlar) >= 3) {
