@@ -106,6 +106,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $where[]  = "v.VoIPHesaplar_HesapDurum = ?";
                     $params[] = $durum;
                 }
+                $baglanti = $_POST['baglanti'] ?? '';
+                if ($baglanti === 'test_edilmedi') {
+                    $where[] = "v.VoIPHesaplar_BaglantiDurum IS NULL";
+                } elseif (in_array($baglanti, ['kuruldu', 'sifre_hatali', 'ulasilamadi', 'sunucu_yok', 'sifre_yok', 'hata'], true)) {
+                    $where[]  = "v.VoIPHesaplar_BaglantiDurum = ?";
+                    $params[] = $baglanti;
+                }
                 if ($birimId !== '') {
                     $where[]  = "EXISTS (SELECT 1 FROM KullaniciBirimYetkileri kbf
                                          WHERE kbf.KullaniciBirimYetkileri_VoIPHesap_id = v.VoIPHesaplar_id
@@ -132,6 +139,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         v.Durum,
                         CASE WHEN ISNULL(v.VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
                         CONVERT(VARCHAR(19), v.GuncellemeTarihi, 120) as GuncellemeTarihi,
+                        v.VoIPHesaplar_BaglantiDurum,
+                        v.VoIPHesaplar_BaglantiMesaj,
+                        CONVERT(VARCHAR(19), v.VoIPHesaplar_BaglantiTarihi, 120) as BaglantiTarihi,
                         k.EntegrasyonKanallari_KanalAdi,
                         e.Entegrasyonlar_Adi as OperatorAdi,
                         (SELECT STRING_AGG(kb.KullaniciBirim_Adi, ', ')
@@ -182,6 +192,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ");
                 echo json_encode(['success' => true, 'data' => $liste]);
                 break;
+
+            // SIP bağlantı testi (Expires: 0 REGISTER — mevcut kayıtları etkilemez). Şifre istemciye dönmez.
+            case 'baglanti_test': {
+                if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
+                require_once __DIR__ . '/../includes/SipBaglantiTesti.php';
+                $id = (int)($_POST['id'] ?? 0);
+                $s  = (new SipBaglantiTesti($db))->test($id);
+                echo json_encode(['success' => true, 'data' => $s]);
+                break;
+            }
 
             // Şifre hiçbir zaman istemciye gönderilmez; yalnız kayıtlı olup olmadığı döner
             case 'hesap_get': {
@@ -451,7 +471,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                     <div class="card-body collapse" id="filterPanel">
                         <div class="row g-3">
-                            <div class="col-md-4">
+                            <div class="col-md-3">
                                 <label class="form-label">Ara</label>
                                 <input type="text" class="form-control" id="f_search" placeholder="Telefon no veya açıklama...">
                             </div>
@@ -470,9 +490,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <option value="pasif">Pasif</option>
                                 </select>
                             </div>
-                            <div class="col-md-3">
+                            <div class="col-md-2">
                                 <label class="form-label">Birim</label>
                                 <select class="form-select select2-basic" id="f_birim">
+                                    <option value="">Tümü</option>
+                                </select>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Bağlantı Durumu</label>
+                                <select class="form-select select2-basic" id="f_baglanti">
                                     <option value="">Tümü</option>
                                 </select>
                             </div>
@@ -506,6 +532,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <th>Birim</th>
                                     <th>Hesap Durumu</th>
                                     <th>SIP Şifre</th>
+                                    <th>Bağlantı Durumu</th>
                                     <th>Son Güncelleme</th>
                                     <th class="text-end" style="width:220px">İşlemler</th>
                                 </tr>
@@ -680,6 +707,12 @@ $(document).ready(function () {
     $('#btnHesapKaydet').on('click', hesapKaydet);
     $('#h_durum').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#hesapModal') });
 
+    const $fb = $('#f_baglanti');
+    Object.keys(BAGLANTI_DURUM).forEach(function (k) {
+        $fb.append(`<option value="${k}">${BAGLANTI_DURUM[k].etiket}${k === 'hata' ? ' (diğer)' : ''}</option>`);
+    });
+    $fb.append('<option value="test_edilmedi">Test Edilmedi</option>');
+
     statsYukle();
     kanalSelectDoldur();
     birimSelectDoldur();
@@ -733,6 +766,7 @@ function hesapListele() {
         kanal_id : $('#f_kanal').val(),
         durum    : $('#f_durum').val(),
         birim_id : $('#f_birim').val(),
+        baglanti : $('#f_baglanti').val(),
     };
 
     $.post(pageUrl, data, function (r) {
@@ -751,6 +785,7 @@ function hesapListele() {
                 <td>${birimBadges(v.Birimler)}</td>
                 <td>${durumBadge(v.VoIPHesaplar_HesapDurum)}</td>
                 <td>${parseInt(v.SifreVar) ? '<span class="text-success" title="Kayıtlı"><i class="bi bi-lock-fill"></i></span>' : '<span class="text-muted">-</span>'}</td>
+                <td id="bag-${parseInt(v.VoIPHesaplar_id)}" data-order="${htmlEncode(v.VoIPHesaplar_BaglantiDurum || 'zz')}">${baglantiCell(v.VoIPHesaplar_id, v.VoIPHesaplar_BaglantiDurum, v.VoIPHesaplar_BaglantiMesaj, v.BaglantiTarihi, parseInt(v.SifreVar) === 1)}</td>
                 <td><small>${v.GuncellemeTarihi || '-'}</small></td>
                 <td class="text-end">${islemlerCell(v)}</td>
             </tr>`);
@@ -782,6 +817,46 @@ function islemlerCell(v) {
 }
 
 // ===== Hat Ekle / Düzenle =====
+// Bağlantı durumu rozetleri (durum kodu → görünüm)
+const BAGLANTI_DURUM = {
+    kuruldu      : { etiket: 'Bağlantı Kuruldu',     renk: 'success',   ikon: 'bi-check-circle' },
+    sifre_hatali : { etiket: 'Şifre Hatalı',         renk: 'danger',    ikon: 'bi-key' },
+    ulasilamadi  : { etiket: 'Bağlantı Kurulamadı',  renk: 'warning',   ikon: 'bi-wifi-off' },
+    sunucu_yok   : { etiket: 'SIP Sunucusu Yok',     renk: 'secondary', ikon: 'bi-hdd-network' },
+    sifre_yok    : { etiket: 'Şifre Kayıtlı Değil',  renk: 'secondary', ikon: 'bi-lock' },
+    hata         : { etiket: 'Bağlantı Kurulamadı',  renk: 'warning',   ikon: 'bi-exclamation-triangle' },
+};
+
+function baglantiCell(id, durum, mesaj, tarih, sifreVar) {
+    const d = BAGLANTI_DURUM[durum];
+    const ipucu = htmlEncode((mesaj || '') + (tarih ? ' · ' + tarih : ''));
+    const rozet = d
+        ? `<span class="badge border border-${d.renk} text-${d.renk} bg-${d.renk}-subtle" title="${ipucu}"><i class="bi ${d.ikon}"></i> ${d.etiket}</span>`
+        : '<span class="badge border text-muted" title="Henüz test edilmedi">Test Edilmedi</span>';
+    const zaman = tarih ? `<div class="text-muted" style="font-size:.75rem">${htmlEncode(tarih)}</div>` : '';
+    const btn = (canEdit && sifreVar)
+        ? ` <button class="btn btn-sm btn-link p-0 ms-1 align-baseline" title="Şimdi test et" onclick="baglantiTest(${parseInt(id)}, this)"><i class="bi bi-arrow-repeat"></i></button>`
+        : '';
+    return rozet + btn + zaman;
+}
+
+function baglantiTest(id, btn) {
+    const $td = $('#bag-' + id);
+    $(btn).prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span>');
+    $.post(pageUrl, { action: 'baglanti_test', id: id }, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        const s = r.data;
+        $td.html(baglantiCell(id, s.durum, s.mesaj, s.tarih, true)).attr('data-order', s.durum);
+        const d = BAGLANTI_DURUM[s.durum] || { etiket: s.durum, renk: 'warning' };
+        Swal.fire({ toast: true, position: 'top-end', timer: 3500, showConfirmButton: false,
+                    icon: s.durum === 'kuruldu' ? 'success' : (s.durum === 'sifre_hatali' ? 'error' : 'warning'),
+                    title: d.etiket, text: s.mesaj });
+    }).fail(function () {
+        Swal.fire('Hata', 'Test isteği başarısız.', 'error');
+        $(btn).prop('disabled', false).html('<i class="bi bi-arrow-repeat"></i>');
+    });
+}
+
 function kanalModalKur(seciliId, sonra) {
     const kur = function () {
         const $sel = $('#h_kanal');
@@ -929,7 +1004,7 @@ function iadeKaydet() {
 
 function filtreTemizle() {
     $('#f_search').val('');
-    $('#f_kanal, #f_durum, #f_birim').val('').trigger('change');
+    $('#f_kanal, #f_durum, #f_birim, #f_baglanti').val('').trigger('change');
     hesapListele();
 }
 

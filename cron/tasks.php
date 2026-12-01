@@ -5153,8 +5153,37 @@ function gorevVoipIslemler(array $params, $db): array
         'bakiye'  => gorevVoipBakiyeKontrol($params, $db),
         'cdr'     => gorevVoipCdrEsitle($params, $db),
         'dahili'  => gorevVoipDahiliMutabakat($params, $db),
-        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye | cdr | dahili)", 'cikti' => ''],
+        'baglanti'=> gorevVoipBaglantiTesti($params, $db),
+        default   => ['durum' => 2, 'sonuc' => "Geçersiz VoIP işlemi: '{$islem}' (hesap | harcama | bakiye | cdr | dahili | baglanti)", 'cikti' => ''],
     };
+}
+
+/**
+ * SIP bağlantı testi (voip_islemler / islem=baglanti): aktif, şifresi kayıtlı her hatta Expires: 0
+ * REGISTER gönderip sonucu VoIPHesaplar_Baglanti* kolonlarına yazar (admin/includes/SipBaglantiTesti.php).
+ * Sağlayıcı bilgisi hattın kanalından (Host/Port/Ayarlar) okunur. Mevcut kayıtları etkilemez.
+ * Hatlar arasında 1 sn beklenir (sağlayıcı art arda denemeyi saldırı saymasın).
+ * Şifre hatalı / ulaşılamayan hat varsa görev uyarı (durum 2) ile biter.
+ */
+function gorevVoipBaglantiTesti(array $params, $db): array
+{
+    ob_start();
+    try {
+        require_once dirname(__DIR__) . '/admin/includes/SipBaglantiTesti.php';
+        $s = (new SipBaglantiTesti($db))->tumunuTest(1000);
+        foreach ($s['satirlar'] as $satir) echo "{$satir}\n";
+
+        $ad = ['kuruldu' => 'kuruldu', 'sifre_hatali' => 'şifre hatalı', 'ulasilamadi' => 'ulaşılamadı',
+               'sunucu_yok' => 'sunucu yok', 'sifre_yok' => 'şifre yok', 'hata' => 'hata'];
+        $parca = [];
+        foreach ($s['sayac'] as $d => $adet) $parca[] = "{$adet} " . ($ad[$d] ?? $d);
+        $sorunlu = $s['toplam'] - ($s['sayac']['kuruldu'] ?? 0);
+        return ['durum' => $sorunlu > 0 ? 2 : 1,
+                'sonuc' => "Bağlantı testi: {$s['toplam']} hat" . ($parca ? ' · ' . implode(' · ', $parca) : ''),
+                'cikti' => ob_get_clean()];
+    } catch (Throwable $e) {
+        return ['durum' => 2, 'sonuc' => 'Bağlantı testi hatası: ' . $e->getMessage(), 'cikti' => ob_get_clean()];
+    }
 }
 
 /**
