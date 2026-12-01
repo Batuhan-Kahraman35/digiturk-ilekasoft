@@ -10,7 +10,7 @@
  * Sürüm değişince CACHE_VERSION artırılır -> eski cache otomatik silinir.
  */
 
-const CACHE_VERSION = 'v1.0.0';
+const CACHE_VERSION = 'v1.0.1';
 const CACHE_PREFIX  = 'digiturk-pwa-';
 const CACHE_NAME    = CACHE_PREFIX + CACHE_VERSION;
 const OFFLINE_URL   = '/admin/offline.html';
@@ -65,9 +65,18 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Sayfa gezinmeleri: NetworkFirst -> offline'da offline.html
+  // offline.html önbellekte yoksa (precache başarısız / cache silinmiş) undefined dönmemeli:
+  // respondWith(undefined) "Failed to convert value to 'Response'" hatası verir.
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).catch(() => caches.match(OFFLINE_URL))
+      fetch(req).catch(() =>
+        caches.match(OFFLINE_URL).then((r) => r || new Response(
+          '<!doctype html><meta charset="utf-8"><title>Çevrimdışı</title>'
+          + '<p style="font-family:sans-serif;padding:2rem">Bağlantı kurulamadı. '
+          + '<a href="javascript:location.reload()">Yeniden dene</a></p>',
+          { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        ))
+      )
     );
     return;
   }
@@ -81,7 +90,7 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
         }
         return res;
-      }).catch(() => cached);
+      }).catch(() => cached || Response.error());
       return cached || network;
     })
   );
