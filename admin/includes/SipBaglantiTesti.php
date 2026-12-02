@@ -14,7 +14,9 @@
  *       sip_kullanici : SIP kullanıcı adı kalıbı, {no} = TelefonNo (varsayılan "{no}")
  *
  * Sonuç VoIPHesaplar_BaglantiDurum / _BaglantiMesaj / _BaglantiTarihi kolonlarına yazılır.
- * Durumlar: kuruldu | sifre_hatali | ulasilamadi | sunucu_yok | sifre_yok | hata
+ * Durumlar: kuruldu | sifre_hatali | hesap_bloke | ulasilamadi | sunucu_yok | sifre_yok | hata
+ * hesap_bloke: sağlayıcı 401/403 gerekçesinde "block" yazıyor (ör. Sippy "401 Account is Blocked") —
+ * şifre değil hat sağlayıcıda kapatılmış.
  * Şifre hiçbir çıktıya / mesaja yazılmaz.
  */
 
@@ -149,7 +151,10 @@ class SipBaglantiTesti
             [$y2, $k2, $ms2] = $this->istek($baglanti, $ctx, 2, "$baslik: $auth");
             if ($k2 === null) return ['durum' => 'ulasilamadi', 'mesaj' => "Yetkili isteğe cevap gelmedi ({$this->zamanAsimi} sn)"];
             if ($k2 === 200)  return ['durum' => 'kuruldu', 'mesaj' => "200 OK ({$ms2} ms)"];
-            if (in_array($k2, [401, 403, 407], true)) return ['durum' => 'sifre_hatali', 'mesaj' => $this->ozet($y2, $k2, $ms2)];
+            if (in_array($k2, [401, 403, 407], true)) {
+                $mesaj = $this->ozet($y2, $k2, $ms2);
+                return ['durum' => stripos($mesaj, 'block') !== false ? 'hesap_bloke' : 'sifre_hatali', 'mesaj' => $mesaj];
+            }
             return ['durum' => 'hata', 'mesaj' => $this->ozet($y2, $k2, $ms2)];
         } finally {
             $this->kapat($baglanti);

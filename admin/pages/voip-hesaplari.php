@@ -109,7 +109,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $baglanti = $_POST['baglanti'] ?? '';
                 if ($baglanti === 'test_edilmedi') {
                     $where[] = "v.VoIPHesaplar_BaglantiDurum IS NULL";
-                } elseif (in_array($baglanti, ['kuruldu', 'sifre_hatali', 'ulasilamadi', 'sunucu_yok', 'sifre_yok', 'hata'], true)) {
+                } elseif (in_array($baglanti, ['kuruldu', 'sifre_hatali', 'hesap_bloke', 'ulasilamadi', 'sunucu_yok', 'sifre_yok', 'hata'], true)) {
                     $where[]  = "v.VoIPHesaplar_BaglantiDurum = ?";
                     $params[] = $baglanti;
                 }
@@ -821,6 +821,7 @@ function islemlerCell(v) {
 const BAGLANTI_DURUM = {
     kuruldu      : { etiket: 'Bağlantı Kuruldu',     renk: 'success',   ikon: 'bi-check-circle' },
     sifre_hatali : { etiket: 'Şifre Hatalı',         renk: 'danger',    ikon: 'bi-key' },
+    hesap_bloke  : { etiket: 'Sağlayıcıda Bloke',    renk: 'danger',    ikon: 'bi-slash-circle' },
     ulasilamadi  : { etiket: 'Bağlantı Kurulamadı',  renk: 'warning',   ikon: 'bi-wifi-off' },
     sunucu_yok   : { etiket: 'SIP Sunucusu Yok',     renk: 'secondary', ikon: 'bi-hdd-network' },
     sifre_yok    : { etiket: 'Şifre Kayıtlı Değil',  renk: 'secondary', ikon: 'bi-lock' },
@@ -849,7 +850,7 @@ function baglantiTest(id, btn) {
         $td.html(baglantiCell(id, s.durum, s.mesaj, s.tarih, true)).attr('data-order', s.durum);
         const d = BAGLANTI_DURUM[s.durum] || { etiket: s.durum, renk: 'warning' };
         Swal.fire({ toast: true, position: 'top-end', timer: 3500, showConfirmButton: false,
-                    icon: s.durum === 'kuruldu' ? 'success' : (s.durum === 'sifre_hatali' ? 'error' : 'warning'),
+                    icon: s.durum === 'kuruldu' ? 'success' : (['sifre_hatali', 'hesap_bloke'].includes(s.durum) ? 'error' : 'warning'),
                     title: d.etiket, text: s.mesaj });
     }).fail(function () {
         Swal.fire('Hata', 'Test isteği başarısız.', 'error');

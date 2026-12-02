@@ -5173,7 +5173,7 @@ function gorevVoipBaglantiTesti(array $params, $db): array
         $s = (new SipBaglantiTesti($db))->tumunuTest(1000);
         foreach ($s['satirlar'] as $satir) echo "{$satir}\n";
 
-        $ad = ['kuruldu' => 'kuruldu', 'sifre_hatali' => 'şifre hatalı', 'ulasilamadi' => 'ulaşılamadı',
+        $ad = ['kuruldu' => 'kuruldu', 'sifre_hatali' => 'şifre hatalı', 'hesap_bloke' => 'sağlayıcıda bloke', 'ulasilamadi' => 'ulaşılamadı',
                'sunucu_yok' => 'sunucu yok', 'sifre_yok' => 'şifre yok', 'hata' => 'hata'];
         $parca = [];
         foreach ($s['sayac'] as $d => $adet) $parca[] = "{$adet} " . ($ad[$d] ?? $d);
