@@ -8,6 +8,9 @@
  *     birim satırı: o birimdeki aktif, dahilisi olan tüm personel (yeni gelen gece eşitlemesinde eklenir);
  *       SantralGelenGrupDepartmanlari doluysa yalnız o departmanlardakiler (boşsa tüm departmanlar)
  *     personel satırı: tek personel; ikisi birden eşleşirse düşük öncelik (penalty) geçerli
+ *     SantralGelenGruplari_HatBirimi = 1: birim satırları yok sayılır, birim kaynağı grubun hatlarının
+ *       o an geçerli teslim birimidir (KullaniciBirimYetkileri_VoIPHesap_id). voip-hesaplari'nda teslim / iade
+ *       grubu anında yeniden yazar (hatGruplariniSenkronEt), ileri tarihli teslimi gece eşitlemesi yakalar.
  *   SantralGelenGrupHatlari     →     gelen_yonlendirme (did = '90XXXXXXXXXX' → kuyruk, maks_bekleme)
  *     dialplan [gelen-yonlendir] REALTIME_FIELD ile okur; eşleme yoksa çağrı 'pilot' kuyruğuna düşer.
  *     kimse_yok_anons kolonuna panel dokunmaz (4. aşama: ses dosyaları).
@@ -60,6 +63,66 @@ final class SantralGelenGrupServisi
         return in_array($kolon, $this->kolonlar[$tablo], true);
     }
 
+    /** SantralGelenGruplari_HatBirimi kolonu var mı (şema değişikliği uygulanmadan kod çalışsın) */
+    public function hatBirimiDestekli(): bool
+    {
+        static $var = null;
+        if ($var === null) {
+            $r = $this->db->fetchOne("SELECT COL_LENGTH('dbo.SantralGelenGruplari', 'SantralGelenGruplari_HatBirimi') AS n");
+            $var = !empty($r['n']);
+        }
+        return $var;
+    }
+
+    /** Grup "üyeler hattın teslim birimi" modunda mı */
+    public function hatBirimiAcik(int $grupId): bool
+    {
+        if (!$this->hatBirimiDestekli()) return false;
+        $r = $this->db->fetchOne("SELECT SantralGelenGruplari_HatBirimi AS h FROM SantralGelenGruplari WHERE SantralGelenGruplari_id = ?", [$grupId]);
+        return !empty($r['h']);
+    }
+
+    /**
+     * Grubun hatlarının o an geçerli teslim birimleri.
+     * @return array<int, string> birim_id => birim adı
+     */
+    public function hatBirimleri(int $grupId): array
+    {
+        $r = [];
+        foreach ($this->db->fetchAll("
+            SELECT DISTINCT b.KullaniciBirim_id AS id, b.KullaniciBirim_Adi AS ad
+            FROM SantralGelenGrupHatlari h
+            INNER JOIN KullaniciBirimYetkileri kby ON kby.KullaniciBirimYetkileri_VoIPHesap_id = h.SantralGelenGrupHatlari_VoIPHesaplar_id
+                   AND kby.Durum = 1
+                   AND (kby.KullaniciBirimYetkileri_BaslangicTarihi IS NULL OR kby.KullaniciBirimYetkileri_BaslangicTarihi <= GETDATE())
+                   AND (kby.KullaniciBirimYetkileri_BitisTarihi     IS NULL OR kby.KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())
+            INNER JOIN KullaniciBirim b ON b.KullaniciBirim_id = kby.KullaniciBirimYetkileri_Birim_id
+            WHERE h.SantralGelenGrupHatlari_Grup_id = ? AND h.Durum = 1
+        ", [$grupId]) as $s) $r[(int)$s['id']] = $s['ad'];
+        return $r;
+    }
+
+    /**
+     * Hat başka birime teslim edildi / iade alındı: hattın bağlı olduğu "hat birimi" modundaki grupları santrale yeniden yazar.
+     * @return array{grup:int, mesaj:string[]}
+     */
+    public function hatGruplariniSenkronEt(int $voipHesapId, int $islemYapan = 1): array
+    {
+        if (!$this->hatBirimiDestekli()) return ['grup' => 0, 'mesaj' => []];
+        $gruplar = $this->db->fetchAll("
+            SELECT g.SantralGelenGruplari_id AS id, g.SantralGelenGruplari_Ad AS ad
+            FROM SantralGelenGrupHatlari h
+            INNER JOIN SantralGelenGruplari g ON g.SantralGelenGruplari_id = h.SantralGelenGrupHatlari_Grup_id
+            WHERE h.SantralGelenGrupHatlari_VoIPHesaplar_id = ? AND h.Durum = 1 AND g.SantralGelenGruplari_HatBirimi = 1
+        ", [$voipHesapId]);
+        $mesaj = [];
+        foreach ($gruplar as $g) {
+            $s = $this->senkron((int)$g['id'], $islemYapan);
+            $mesaj[] = "\"{$g['ad']}\" grubu: " . ($s['success'] ? $s['message'] : 'santrale yazılamadı (' . $s['message'] . ')');
+        }
+        return ['grup' => count($gruplar), 'mesaj' => $mesaj];
+    }
+
     /** Grubun santralde kullanılacak ses ayarları (yalnız santralde hazır olan sesler) */
     private function sesAyarlari(array $g): array
     {
@@ -109,27 +172,44 @@ final class SantralGelenGrupServisi
      */
     public function uyeler(int $grupId): array
     {
+        // Üye kaynakları: tanımlı personel + (hat birimi modunda) hatların teslim birimi, değilse tanımlı birimler
+        $hatBirimi = $this->hatBirimiAcik($grupId) ? 1 : 0;
         $satirlar = $this->db->fetchAll("
+            WITH Kaynak AS (
+                SELECT u.SantralGelenGrupUyeleri_Kullanici_id AS KullaniciId, u.SantralGelenGrupUyeleri_Birim_id AS BirimId,
+                       ISNULL(u.SantralGelenGrupUyeleri_Oncelik, 0) AS Oncelik,
+                       CASE WHEN u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL THEN 'personel' ELSE 'birim' END AS Tur
+                FROM SantralGelenGrupUyeleri u
+                WHERE u.SantralGelenGrupUyeleri_Grup_id = ? AND u.Durum = 1
+                  AND (u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL OR ? = 0)
+                UNION
+                SELECT CAST(NULL AS INT), kby.KullaniciBirimYetkileri_Birim_id, 0, 'hat'
+                FROM SantralGelenGrupHatlari h
+                INNER JOIN KullaniciBirimYetkileri kby ON kby.KullaniciBirimYetkileri_VoIPHesap_id = h.SantralGelenGrupHatlari_VoIPHesaplar_id
+                       AND kby.Durum = 1
+                       AND (kby.KullaniciBirimYetkileri_BaslangicTarihi IS NULL OR kby.KullaniciBirimYetkileri_BaslangicTarihi <= GETDATE())
+                       AND (kby.KullaniciBirimYetkileri_BitisTarihi     IS NULL OR kby.KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())
+                WHERE h.SantralGelenGrupHatlari_Grup_id = ? AND h.Durum = 1 AND ? = 1
+            )
             SELECT k.kullanici_id AS kid, d.SantralDahilileri_DahiliNo AS dahili,
                    LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad,
-                   u.SantralGelenGrupUyeleri_Oncelik AS oncelik,
-                   CASE WHEN u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL THEN 'personel' ELSE 'birim' END AS kaynak,
+                   u.Oncelik AS oncelik, u.Tur AS kaynak,
                    b.KullaniciBirim_Adi AS birim, dp.departman_adi AS departman
-            FROM SantralGelenGrupUyeleri u
+            FROM Kaynak u
             INNER JOIN Kullanicilar k
-                    ON k.kullanici_id = u.SantralGelenGrupUyeleri_Kullanici_id
-                    OR (u.SantralGelenGrupUyeleri_Birim_id IS NOT NULL AND k.kullanici_birim_id = u.SantralGelenGrupUyeleri_Birim_id)
+                    ON k.kullanici_id = u.KullaniciId
+                    OR (u.BirimId IS NOT NULL AND k.kullanici_birim_id = u.BirimId)
             INNER JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id AND d.Durum = 1
             LEFT JOIN KullaniciBirim b ON b.KullaniciBirim_id = k.kullanici_birim_id
             LEFT JOIN Kullanici_Departmanlar dp ON dp.departman_id = k.kullanici_departman_id
-            WHERE u.SantralGelenGrupUyeleri_Grup_id = ? AND u.Durum = 1 AND k.kullanici_durum = 1
+            WHERE k.kullanici_durum = 1
               -- departman filtresi yalnız birimden gelenlere: tek tek eklenen personel her zaman girer, filtre boşsa tüm departmanlar
-              AND (u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL
-                   OR NOT EXISTS (SELECT 1 FROM SantralGelenGrupDepartmanlari gd WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = u.SantralGelenGrupUyeleri_Grup_id AND gd.Durum = 1)
+              AND (u.KullaniciId IS NOT NULL
+                   OR NOT EXISTS (SELECT 1 FROM SantralGelenGrupDepartmanlari gd WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = ? AND gd.Durum = 1)
                    OR k.kullanici_departman_id IN (SELECT gd.SantralGelenGrupDepartmanlari_Departman_id FROM SantralGelenGrupDepartmanlari gd
-                                                   WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = u.SantralGelenGrupUyeleri_Grup_id AND gd.Durum = 1))
+                                                   WHERE gd.SantralGelenGrupDepartmanlari_Grup_id = ? AND gd.Durum = 1))
             ORDER BY ad
-        ", [$grupId]);
+        ", [$grupId, $hatBirimi, $grupId, $hatBirimi, $grupId, $grupId]);
         $uyeler = [];
         foreach ($satirlar as $s) {
             $kid = (int)$s['kid'];

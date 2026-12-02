@@ -105,6 +105,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $g['uye_sayisi']  = count($servis->uyeler((int)$g['id']));
                     $g['kuyruk']      = SantralGelenGrupServisi::kuyrukAdi((int)$g['id']);
                     $g['test_no']     = SantralGelenGrupServisi::testNo((int)$g['id']);
+                    // Hat birimi: modu açıksa üyeler hattın teslim biriminden; kapalıysa uyuşmazlık uyarısı
+                    $hb = $servis->hatBirimleri((int)$g['id']);
+                    $g['hat_birimi']    = $servis->hatBirimiAcik((int)$g['id']);
+                    $g['hat_birim_ad']  = implode(', ', $hb);
+                    $g['birim_uyari']   = null;
+                    if (!$g['hat_birimi'] && $hb) {
+                        $grupBirim = array_map('intval', array_column($db->fetchAll(
+                            "SELECT SantralGelenGrupUyeleri_Birim_id AS b FROM SantralGelenGrupUyeleri
+                             WHERE SantralGelenGrupUyeleri_Grup_id = ? AND Durum = 1 AND SantralGelenGrupUyeleri_Birim_id IS NOT NULL", [(int)$g['id']]), 'b'));
+                        $eksik = array_diff_key($hb, array_flip($grupBirim));
+                        if ($eksik) $g['birim_uyari'] = 'Hat ' . implode(', ', $eksik) . ' birimine teslim edilmiş ama bu birim grubun üyeleri arasında yok.';
+                    }
                 }
                 unset($g);
                 echo json_encode(['success' => true, 'data' => $gruplar], JSON_UNESCAPED_UNICODE);
@@ -145,6 +157,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $g['personeller'] = array_values(array_map('intval', array_filter(array_column($u, 'k'))));
                 $g['departmanlar'] = array_map('intval', array_column($db->fetchAll(
                     "SELECT SantralGelenGrupDepartmanlari_Departman_id AS d FROM SantralGelenGrupDepartmanlari WHERE SantralGelenGrupDepartmanlari_Grup_id = ? AND Durum = 1", [$id]), 'd'));
+                $g['hat_birimi']   = $servis->hatBirimiAcik($id);
+                $g['hat_birim_ad'] = implode(', ', $servis->hatBirimleri($id));
                 echo json_encode(['success' => true, 'data' => $g], JSON_UNESCAPED_UNICODE);
                 exit;
             }
@@ -234,6 +248,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'SantralGelenGruplari_KimseYokSes_ID'  => $sesId('kimse_yok_ses'),
                     'Durum'                              => !empty($_POST['aktif']) ? 1 : 0,
                 ];
+                // Üyeler hattın teslim biriminden: birim seçimi yok sayılır (hat birimi her teslim / iadede güncellenir)
+                $hatBirimi = !empty($_POST['hat_birimi']) && $servis->hatBirimiDestekli();
+                if ($servis->hatBirimiDestekli()) $veri['SantralGelenGruplari_HatBirimi'] = $hatBirimi ? 1 : 0;
+                if ($hatBirimi) {
+                    if (!$hatIdler) throw new InvalidArgumentException('"Üyeler hattın biriminden" için en az bir bağlı hat seçin.');
+                    $birimIdler = [];
+                }
                 if ($id > 0) {
                     $set = []; $p = [];
                     foreach ($veri as $k => $v) { $set[] = "$k = ?"; $p[] = $v; }
@@ -605,6 +626,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <select class="form-select" id="g_hatlar" name="hatlar[]" multiple>
                                 <?php foreach ($hatlar as $h): ?><option value="<?= (int)$h['id'] ?>"><?= htmlspecialchars($h['no']) ?></option><?php endforeach; ?>
                             </select></div>
+                        <?php if ($servis->hatBirimiDestekli()): ?>
+                        <div class="col-md-12">
+                            <div class="form-check form-switch">
+                                <input class="form-check-input" type="checkbox" role="switch" id="g_hat_birimi" name="hat_birimi" value="1">
+                                <label class="form-check-label" for="g_hat_birimi">Üyeler hattın teslim edildiği birimden gelsin<?= $bilgi('Açıkken üye birim elle seçilmez: bağlı hatların VoIP Hesapları sayfasında teslim edildiği birim kullanılır. Hat başka birime teslim edildiğinde ya da iade alındığında grup santrale anında yeniden yazılır; ileri tarihli teslimi gece eşitlemesi uygular. Departman filtresi ve tek tek eklenen personel aynen çalışır.') ?></label>
+                                <div class="form-text" id="g_hat_birim_bilgi"></div>
+                            </div>
+                        </div>
+                        <?php endif; ?>
                         <div class="col-md-4"><label class="form-label" for="g_birimler">Üye birimler<?= $bilgi('Seçilen birimdeki aktif ve dahilisi olan personel kuyruğa girer (Departmanlar seçiliyse yalnız o departmanlardakiler). Birime sonradan katılan kişi gece eşitlemesinde otomatik eklenir, ayrılan çıkarılır.') ?></label>
                             <select class="form-select" id="g_birimler" name="birimler[]" multiple>
                                 <?php foreach ($birimler as $b): ?><option value="<?= (int)$b['id'] ?>"><?= htmlspecialchars($b['ad']) ?></option><?php endforeach; ?>
@@ -729,7 +759,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 g.sira,
                 `<strong>${esc(g.ad)}</strong><div class="small text-muted font-monospace">${esc(g.kuyruk)}${g.test_no ? ' · test: ' + esc(g.test_no) : ''}</div>`,
                 rozetler(g.hatlar, 'info'),
-                rozetler(g.uye_tanimi, 'secondary') + (g.departmanlar ? '<div class="mt-1">' + rozetler(g.departmanlar, 'light border text-dark') + '</div>' : ''),
+                (g.hat_birimi
+                    ? `<span class="badge text-bg-primary me-1" title="Üyeler hattın teslim edildiği birimden"><i class="bi bi-link-45deg"></i> Hattın birimi: ${esc(g.hat_birim_ad || 'teslim yok')}</span>`
+                      + (g.uye_tanimi ? rozetler(g.uye_tanimi, 'secondary') : '')
+                    : rozetler(g.uye_tanimi, 'secondary'))
+                + (g.birim_uyari ? `<div class="mt-1"><span class="badge text-bg-warning" title="${esc(g.birim_uyari)}"><i class="bi bi-exclamation-triangle"></i> Hat birimi uyuşmuyor</span></div>` : '')
+                + (g.departmanlar ? '<div class="mt-1">' + rozetler(g.departmanlar, 'light border text-dark') + '</div>' : ''),
                 g.uye_sayisi,
                 esc(g.strateji_ad),
                 `${g.calma} sn / ${g.maks_bekleme} sn`,
@@ -754,13 +789,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const kuyruk = { acik: '<span class="badge text-bg-success">Çağrı alır</span>', bekliyor: '<span class="badge text-bg-warning">Beklemede</span>',
                              yok: '<span class="badge text-bg-secondary" title="Santrale henüz yazılmadı">Yazılmadı</span>' };
             $('#uyeListe').html(r.data.map(u => `<tr><td>${esc(u.ad)}</td><td class="font-monospace">${esc(u.dahili)}</td>
-                <td>${u.kaynak === 'birim' ? 'Birim: ' + esc(u.birim || '') : 'Personel'}${u.departman ? ' <span class="text-muted">· ' + esc(u.departman) + '</span>' : ''}</td>
+                <td>${u.kaynak === 'birim' ? 'Birim: ' + esc(u.birim || '') : (u.kaynak === 'hat' ? 'Hattın birimi: ' + esc(u.birim || '') : 'Personel')}${u.departman ? ' <span class="text-muted">· ' + esc(u.departman) + '</span>' : ''}</td>
                 <td><span class="badge text-bg-${esc(u.renk)}">${esc(u.durum)}</span></td><td>${kuyruk[u.kuyruk] || ''}</td></tr>`).join(''));
         }, 'json');
     }
 
+    // "Üyeler hattın biriminden" açıkken birim seçimi devre dışı (kayıtta yok sayılır)
+    function hatBirimiUygula() {
+        const acik = $('#g_hat_birimi').is(':checked');
+        $('#g_birimler').prop('disabled', acik).trigger('change.select2');
+        $('#g_hat_birim_bilgi').toggleClass('d-none', !acik);
+    }
+
     function grupAc(id) {
         $('#grupForm')[0].reset();
+        $('#g_hat_birim_bilgi').text('Kayıttan sonra bağlı hatların teslim birimi kullanılır.');
+        hatBirimiUygula();
         $('#g_id').val(id || '');
         ['#g_hatlar', '#g_birimler', '#g_departmanlar', '#g_personeller'].forEach(s => secimKur(s, []));
         SES_ALANLARI.forEach(s => secimKur(s, '0'));
@@ -781,6 +825,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#g_aktif').prop('checked', g.Durum == 1);
             secimKur('#g_hatlar', g.hatlar.map(String));
             secimKur('#g_birimler', g.birimler.map(String));
+            $('#g_hat_birimi').prop('checked', !!g.hat_birimi);
+            $('#g_hat_birim_bilgi').text(g.hat_birim_ad ? 'Şu an: ' + g.hat_birim_ad : 'Bağlı hatların şu an geçerli teslim kaydı yok.');
+            hatBirimiUygula();
             secimKur('#g_departmanlar', g.departmanlar.map(String));
             secimKur('#g_personeller', g.personeller.map(String));
             secimKur('#g_karsilama', String(g.SantralGelenGruplari_KarsilamaSes_ID || '0'));
@@ -888,6 +935,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $(document).ready(function () {
         grupModal = new bootstrap.Modal(document.getElementById('grupModal'));
+        $('#g_hat_birimi').on('change', hatBirimiUygula);
         // Modal select'leri: custom.js'in otomatik init'i dropdownParent veremez → destroy + yeniden kur
         ['#g_strateji', '#g_hatlar', '#g_birimler', '#g_departmanlar', '#g_personeller'].concat(SES_ALANLARI).forEach(function (sec) {
             if ($(sec).hasClass('select2-hidden-accessible')) $(sec).select2('destroy');

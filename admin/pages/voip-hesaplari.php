@@ -74,6 +74,21 @@ function voipBirimKisitWhere(array $izinliBirimler): array {
     return [$sql, $izinliBirimler];
 }
 
+/**
+ * Teslim / iade sonrası: hattın bağlı olduğu "üyeler hattın biriminden" gelen arama gruplarını santrale yeniden yazar.
+ * Santral hatası teslim / iade işlemini geri almaz; yalnız mesaja eklenir.
+ */
+function hatGrupSenkronMesaji($db, int $hesapId, int $kullaniciId): string {
+    try {
+        require_once __DIR__ . '/../includes/SantralGelenGrupServisi.php';
+        $s = (new SantralGelenGrupServisi($db))->hatGruplariniSenkronEt($hesapId, $kullaniciId);
+        return $s['mesaj'] ? ' ' . implode(' ', $s['mesaj']) : '';
+    } catch (Throwable $e) {
+        error_log('[voip-hesaplari] grup senkron: ' . $e->getMessage());
+        return ' Gelen arama grubu santrale yazılamadı: ' . $e->getMessage();
+    }
+}
+
 // ─── AJAX ─────────────────────────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (ob_get_level()) ob_end_clean();
@@ -323,7 +338,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'GuncelleyenKullanici'                    => $user['kullanici_id'],
                     'GuncellemeTarihi'                        => $now,
                 ]);
-                echo json_encode(['success' => (bool)$ok, 'message' => $ok ? 'Hesap birime teslim edildi.' : 'Teslim kaydı oluşturulamadı.']);
+                $mesaj = $ok ? 'Hesap birime teslim edildi.' : 'Teslim kaydı oluşturulamadı.';
+                if ($ok) $mesaj .= hatGrupSenkronMesaji($db, $hesapId, (int)$user['kullanici_id']);
+                echo json_encode(['success' => (bool)$ok, 'message' => $mesaj]);
                 break;
 
             case 'iade_al':
@@ -358,7 +375,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'GuncellemeTarihi'                    => $now,
                     ], ['KullaniciBirimYetkileri_id' => $k['KullaniciBirimYetkileri_id']]);
                 }
-                echo json_encode(['success' => true, 'message' => 'Hesap iade alındı.']);
+                echo json_encode(['success' => true, 'message' => 'Hesap iade alındı.' . hatGrupSenkronMesaji($db, $hesapId, (int)$user['kullanici_id'])]);
                 break;
 
             default:
