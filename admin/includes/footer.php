@@ -222,9 +222,7 @@ document.addEventListener('DOMContentLoaded', function () {
 // AJAX isteklerinin (401) yakalanmasi. Script kosulsuz yuklenir: kalan sure
 // sifir olsa bile 401 yakalayicisinin devrede olmasi gerekir.
 if (Auth::check()):
-    $_oturumKalan = !empty($_SESSION['login_time'])
-        ? oturumTimeoutSaniye() - (time() - $_SESSION['login_time'])
-        : 0;
+    $_oturumKalan = oturumKalanSaniye();
 ?>
 <script>
 window.OTURUM_TAKIP = {

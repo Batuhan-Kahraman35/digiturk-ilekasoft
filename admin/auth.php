@@ -42,6 +42,25 @@ function oturumTimeoutSaniye(): int {
 // PHP'nin kendi oturum omru de ayni degere baglanir.
 // Aksi halde gc_maxlifetime (varsayilan 1440 sn = 24 dk) uygulama timeout'undan
 // once devreye girip oturumu erkenden dusurur.
+/**
+ * Oturum süresi SON İŞLEMDEN itibaren sayılır (kayan süre). Son işlem zamanı $_SESSION['son_aktivite'];
+ * eski oturumlarda yoksa login_time kullanılır. login_time yalnız giriş zamanıdır ("Son giriş").
+ * Yenileyenler: sayfa açılışı (requireAuth), oturum.php?action=uzat (kullanıcı etkileşimi, uyarıdaki düğme,
+ * panel telefonu). Arka plan yoklamaları (AJAX) yenilemez; açık unutulan sekme oturumu açık tutmasın.
+ */
+function oturumSonAktivite(): int {
+    return (int)($_SESSION['son_aktivite'] ?? $_SESSION['login_time'] ?? 0);
+}
+
+function oturumKalanSaniye(): int {
+    $son = oturumSonAktivite();
+    return $son > 0 ? max(0, oturumTimeoutSaniye() - (time() - $son)) : 0;
+}
+
+function oturumAktiviteYenile(): void {
+    $_SESSION['son_aktivite'] = time();
+}
+
 ini_set('session.gc_maxlifetime', (string)oturumTimeoutSaniye());
 session_set_cookie_params(['lifetime' => 0, 'path' => '/']);
 
@@ -86,6 +105,7 @@ class Auth {
         $_SESSION['user_departman_id'] = $user['kullanici_departman_id'];
         $_SESSION['logged_in'] = true;
         $_SESSION['login_time'] = time();
+        $_SESSION['son_aktivite'] = time();
         $_SESSION['sifre_degistirmeli'] = $user['kullanici_sifre_degistirmeli'] ?? 0;
 
         // Santral dahilisi: her girişte SIP şifresi yenilenir (yoksa dahili açılır).
@@ -119,8 +139,8 @@ class Auth {
             return false;
         }
         
-        // 2 saatlik timeout kontrolü
-        if (isset($_SESSION['login_time']) && (time() - $_SESSION['login_time'] > oturumTimeoutSaniye())) {
+        // Zaman aşımı: son işlemden bu yana geçen süre (tanim_site_ayarlari.site_ayarlari_session_timeout_min)
+        if (oturumSonAktivite() > 0 && (time() - oturumSonAktivite() > oturumTimeoutSaniye())) {
             self::logout();
             return false;
         }
@@ -187,6 +207,7 @@ class Auth {
         $_SESSION['user_name']         = trim($hedef['kullanici_ad'] . ' ' . $hedef['kullanici_soyad']);
         $_SESSION['user_departman_id'] = $hedef['kullanici_departman_id'];
         $_SESSION['login_time']        = time();
+        $_SESSION['son_aktivite']      = time();
         $_SESSION['sifre_degistirmeli'] = 0;
 
         return true;
@@ -207,6 +228,7 @@ class Auth {
         $_SESSION['user_name']         = $imp['user_name'];
         $_SESSION['user_departman_id'] = $imp['user_departman_id'];
         $_SESSION['login_time']        = $imp['login_time'];
+        $_SESSION['son_aktivite']      = time();
         $_SESSION['sifre_degistirmeli'] = 0;
 
         return true;
@@ -325,6 +347,12 @@ function requireAuth() {
         redirect('/admin/login.php');
     }
     
+    // Gerçek sayfa açılışı (gezinti) oturum süresini yeniler; AJAX / API istekleri yenilemez
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && !isAjaxRequest()
+        && strpos($_SERVER['REQUEST_URI'] ?? '', '/api/') === false) {
+        oturumAktiviteYenile();
+    }
+
     // İlk girişte şifre değiştirme zorunluluğu kontrolü
     if (!empty($_SESSION['sifre_degistirmeli'])) {
         $currentPage = basename($_SERVER['SCRIPT_FILENAME'], '.php');

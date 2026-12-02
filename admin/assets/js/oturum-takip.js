@@ -20,10 +20,26 @@
     var API = '/admin/api/oturum.php';
 
     var kalan     = parseInt(ayar.kalan, 10) || 0;
+    var omur      = parseInt(ayar.omur, 10) || 0;
     var sayacId   = null;
     var acik      = false;
     var overlay   = null;
     var sayacEl   = null;
+
+    // ── Sekmeler arası eşitleme ───────────────────────────────────────
+    // Süre son işlemden sayılır (sunucu: son_aktivite). Sayfa açılışı, kullanıcı etkileşimi,
+    // uyarıdaki "Oturumu Uzat" ve panel telefonu süreyi yeniler; her yenileme aynı kanaldan
+    // { tip: 'oturum_uzatildi', kalan } olarak yayınlanır ve açık tüm sekmeler sayacını günceller.
+    var KANAL = 'BroadcastChannel' in window ? new BroadcastChannel('santral-telefon') : null;
+
+    function yayinla() {
+        if (KANAL && kalan > 0) KANAL.postMessage({ tip: 'oturum_uzatildi', kalan: kalan });
+    }
+
+    // Etkileşimle uzatma aralığı: en fazla 5 dk, kısa ömürlü oturumda ömrün dörtte biri
+    var AKTIVITE_ARALIK = Math.max(30, Math.min(300, Math.floor(omur / 4) || 300)) * 1000;
+    var sonEtkilesim = 0;
+    var sonUzatma    = Date.now(); // bu sayfanın açılışı süreyi zaten yeniledi
 
     // ── Uyarı penceresi ────────────────────────────────────────────────
     function stilEkle() {
@@ -123,6 +139,8 @@
             .then(function (d) {
                 if (!d || !d.oturum) { zamanAsimi(); return; }
                 kalan = d.kalan;
+                sonUzatma = Date.now();
+                yayinla();
                 pencereKapat();
                 if (typeof showToast === 'function') {
                     showToast('Oturumunuz uzatıldı.', 'success');
@@ -192,15 +210,40 @@
             if (!document.hidden) senkronize();
         });
 
-        // Panel telefonu temsilci aktifken / görüşmedeyken oturumu uzatır ve bildirir: sayaç ve uyarı güncellenir
-        if ('BroadcastChannel' in window) {
-            new BroadcastChannel('santral-telefon').addEventListener('message', function (e) {
+        // Başka sekme / panel telefonu oturumu uzattı: sayaç ve uyarı güncellenir
+        if (KANAL) {
+            KANAL.addEventListener('message', function (e) {
                 var m = e.data || {};
                 if (m.tip !== 'oturum_uzatildi' || !m.kalan) return;
                 kalan = parseInt(m.kalan, 10) || kalan;
+                sonUzatma = Date.now(); // diğer sekmeler aynı anda sunucuya gitmesin
                 if (acik && kalan > UYARI_ESIGI) pencereKapat();
             });
         }
+
+        // Bu sayfanın açılışı süreyi yeniledi: diğer sekmelere bildir
+        yayinla();
+
+        // Kullanıcı etkileşimi (fare, klavye, kaydırma, dokunma) süreyi uzatır. Uyarı açıkken
+        // uzatma yalnız düğmeyle yapılır; arka plandaki AJAX yoklamaları hiç uzatmaz.
+        ['mousedown', 'mousemove', 'keydown', 'wheel', 'scroll', 'touchstart'].forEach(function (ad) {
+            document.addEventListener(ad, function () { sonEtkilesim = Date.now(); }, { passive: true, capture: true });
+        });
+        var uzatiliyor = false;
+        setInterval(function () {
+            if (acik || uzatiliyor || document.hidden) return;
+            if (sonEtkilesim <= sonUzatma || Date.now() - sonUzatma < AKTIVITE_ARALIK) return;
+            uzatiliyor = true;
+            istek('uzat')
+                .then(function (d) {
+                    if (!d || !d.oturum) { zamanAsimi(); return; }
+                    kalan = d.kalan;
+                    sonUzatma = Date.now();
+                    yayinla();
+                })
+                .catch(function () { /* ağ hatası: bir sonraki turda tekrar denenir */ })
+                .then(function () { uzatiliyor = false; });
+        }, 15000);
     }
 
     // ── Oturumu biten isteklerin yakalanması ───────────────────────────
