@@ -104,7 +104,18 @@ $impersonate = Auth::isImpersonating();
             <div class="d-flex justify-content-center gap-4">
                 <button class="btn btn-success btn-yuvarlak d-none" id="btnCevapla" title="Cevapla"><i class="bi bi-telephone-fill"></i></button>
                 <button class="btn btn-outline-secondary btn-yuvarlak d-none" id="btnSessiz" title="Mikrofonu kapat"><i class="bi bi-mic-fill"></i></button>
+                <button class="btn btn-outline-primary btn-yuvarlak d-none" id="btnAktar" title="Başka temsilciye aktar"><i class="bi bi-arrow-left-right"></i></button>
                 <button class="btn btn-danger btn-yuvarlak" id="btnKapat" title="Kapat"><i class="bi bi-telephone-x-fill"></i></button>
+            </div>
+            <!-- Kör aktarma: müsait temsilciler (admin/api/santral-durum.php?action=aktarma_hedefleri) -->
+            <div id="aktarKutu" class="text-start mt-3 d-none">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <strong class="small"><i class="bi bi-arrow-left-right"></i> Aktar</strong>
+                    <button type="button" class="btn-close btn-sm" id="btnAktarKapat" aria-label="Kapat"></button>
+                </div>
+                <input type="search" class="form-control form-control-sm mb-2" id="aktarAra" placeholder="Ad, birim ya da dahili ara…" autocomplete="off">
+                <div class="list-group list-group-flush small" id="aktarListe" style="max-height: 220px; overflow-y: auto;"></div>
+                <div class="form-text">Çağrı seçilen temsilcide 30 sn çalar; açılmazsa müşteri hattan düşer.</div>
             </div>
         </div>
     </div>
@@ -168,7 +179,7 @@ $impersonate = Auth::isImpersonating();
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="/admin/assets/js/vendor/jssip.min.js?v=3.10.1"></script>
-<script src="/admin/assets/js/santral-telefon.js?v=10"></script>
+<script src="/admin/assets/js/santral-telefon.js?v=11"></script>
 <?php endif; ?>
 </body>
 </html>

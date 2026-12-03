@@ -74,6 +74,45 @@ final class SantralTemsilciDurum
         return null;
     }
 
+    /**
+     * Kör aktarma hedefleri: dahilisi olan aktif personel (kendisi hariç) ve anlık durumu.
+     * musait = açık durum satırı çağrı alan bir durum (Hazır vb.); diğerleri listede görünür ama seçilemez
+     * (meşgul / molada hedefe aktarılan çağrı santralde düşer).
+     */
+    public function aktarmaHedefleri(int $kid): array
+    {
+        $this->zamanAsimiTemizle();
+        $satirlar = $this->db->fetchAll("
+            SELECT k.kullanici_id AS kid, d.SantralDahilileri_DahiliNo AS dahili,
+                   LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad,
+                   b.KullaniciBirim_Adi AS birim, g.durum_id
+            FROM dbo.SantralDahilileri d
+            INNER JOIN dbo.Kullanicilar k ON k.kullanici_id = d.SantralDahilileri_Kullanici_id AND k.kullanici_durum = 1
+            LEFT JOIN dbo.KullaniciBirim b ON b.KullaniciBirim_id = k.kullanici_birim_id
+            OUTER APPLY (
+                SELECT TOP 1 x.SantralTemsilciDurumGecmisi_Durum_ID AS durum_id
+                FROM dbo.SantralTemsilciDurumGecmisi x
+                WHERE x.SantralTemsilciDurumGecmisi_Kullanici_id = k.kullanici_id AND x.SantralTemsilciDurumGecmisi_Bitis IS NULL
+                ORDER BY x.SantralTemsilciDurumGecmisi_id DESC
+            ) g
+            WHERE d.Durum = 1 AND k.kullanici_id <> ?
+        ", [$kid]);
+        $liste = [];
+        foreach ($satirlar as $r) {
+            $t = $r['durum_id'] !== null ? $this->tanimId((int)$r['durum_id']) : null;
+            $liste[] = [
+                'dahili' => (string)$r['dahili'],
+                'ad'     => $r['ad'],
+                'birim'  => $r['birim'],
+                'durum'  => $t ? ['kod' => $t['kod'], 'ad' => $t['ad'], 'renk' => $t['renk']] : null,
+                'musait' => $t !== null && $t['cagri_alir'],
+            ];
+        }
+        // Müsaitler önce, sonra ada göre
+        usort($liste, fn($a, $b) => [$b['musait'], $a['ad']] <=> [$a['musait'], $b['ad']]);
+        return $liste;
+    }
+
     /** Temsilcinin elle seçebileceği durumlar (+ bugünkü kullanım dakikası) */
     public function secilebilirler(int $kid): array
     {

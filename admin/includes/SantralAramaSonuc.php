@@ -22,6 +22,12 @@ final class SantralAramaSonuc
         'gelen_cevapsiz' => ['Cevapsız gelen çağrı',     'gelen'],
     ];
 
+    /**
+     * Cevaplanan çağrı başka dahiliye aktarıldı (panel telefonu, kör aktarma). Cevaplanmayan kodlardan
+     * değildir (KODLAR'da yok, iletişim durumuyla eşlenmez); Sonuc dolu olduğu için aktaranda Dispo istenmez.
+     */
+    public const AKTARILDI = 'aktarildi';
+
     public static function gecerliMi(string $kod): bool
     {
         return isset(self::KODLAR[$kod]);
@@ -29,6 +35,7 @@ final class SantralAramaSonuc
 
     public static function etiket(string $kod): string
     {
+        if ($kod === self::AKTARILDI) return 'Aktarıldı';
         return self::KODLAR[$kod][0] ?? $kod;
     }
 

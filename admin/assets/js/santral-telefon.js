@@ -199,6 +199,11 @@
                 sip_kodu: e.message && e.message.status_code ? e.message.status_code : '',
                 call_id: s._request ? s._request.call_id : '', basvuru_id: b && b.basvuruId ? b.basvuruId : ''
             };
+            // Kör aktarma: sonucu çağrıyı alan temsilci girer, aktaranda Dispo açılmaz
+            if (s._aktarim && s._aktarim.kabul) {
+                veri.aktarilan_dahili = s._aktarim.dahili;
+                veri.aktarilan_ad = s._aktarim.ad;
+            }
             if (!s._cevaplandi) {
                 if (gelen) {
                     veri.sonuc = 'gelen_cevapsiz';
@@ -210,6 +215,7 @@
             }
             if (oturumBitti.gorusmeSonu) { oturumBitti.gorusmeSonu = false; setTimeout(oturumBitti, 1500); }
             var dahiliGorusme = String(karsiNo).replace(/\D/g, '').length < 10;
+            if (veri.aktarilan_dahili) dahiliGorusme = true; // Dispo yok, doğrudan boşa çıkılır
             if (s._cevaplandi && !dahiliGorusme) dispoBekle(karsiNo); // sunucu yanıtına kadar yeni çağrı yok
             cagriBildir(veri);
 
@@ -262,6 +268,9 @@
         $('btnCevapla').classList.toggle('d-none', !gelenCaliyor);
         $('btnSessiz').classList.toggle('d-none', !(oturum && oturum.isEstablished()));
         $('btnSessiz').innerHTML = sessiz ? '<i class="bi bi-mic-mute-fill"></i>' : '<i class="bi bi-mic-fill"></i>';
+        var aktarilabilir = !!(oturum && oturum.isEstablished() && !oturum._aktarim);
+        $('btnAktar').classList.toggle('d-none', !aktarilabilir);
+        if (!aktarilabilir) $('aktarKutu').classList.add('d-none');
         yayinla();
     }
 
@@ -847,6 +856,82 @@
         if (sessiz) oturum.mute({ audio: true }); else oturum.unmute({ audio: true });
         kutular();
     });
+    // ─── Kör aktarma (SIP REFER) ─────────────────────────────────────────────
+    // Santral (personel bağlamı) aktarılan çağrıyı _1XXX ile dahiliye çevirir; dialplan değişikliği gerekmez.
+    // Hedef listesi yalnız müsait (çağrı alan durumdaki) temsilcileri seçtirir: meşgul hedefte müşteri düşer.
+    var aktarHedefler = [];
+
+    function aktarListeCiz() {
+        var q = $('aktarAra').value.trim().toLocaleLowerCase('tr');
+        var kutu = $('aktarListe');
+        kutu.innerHTML = '';
+        var liste = aktarHedefler.filter(function (h) {
+            return !q || (h.ad + ' ' + (h.birim || '') + ' ' + h.dahili).toLocaleLowerCase('tr').indexOf(q) !== -1;
+        });
+        if (!liste.length) {
+            kutu.innerHTML = '<div class="text-muted py-2">' + (aktarHedefler.length ? 'Eşleşen temsilci yok.' : 'Dahilisi olan temsilci yok.') + '</div>';
+            return;
+        }
+        liste.forEach(function (h) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'list-group-item list-group-item-action d-flex justify-content-between align-items-center px-1';
+            b.disabled = !h.musait;
+            var sol = document.createElement('span');
+            sol.textContent = h.ad + ' (' + h.dahili + ')' + (h.birim ? ' · ' + h.birim : '');
+            var rozet = document.createElement('span');
+            rozet.className = 'badge';
+            rozet.style.background = h.durum && h.durum.renk ? h.durum.renk : '#6c757d';
+            rozet.textContent = h.durum ? h.durum.ad : 'Çevrimdışı';
+            b.appendChild(sol); b.appendChild(rozet);
+            b.addEventListener('click', function () { aktar(h); });
+            kutu.appendChild(b);
+        });
+    }
+
+    function aktarAc() {
+        if (!oturum || !oturum.isEstablished()) return;
+        $('aktarKutu').classList.remove('d-none');
+        $('aktarAra').value = '';
+        $('aktarListe').innerHTML = '<div class="text-muted py-2">Yükleniyor…</div>';
+        durumApi({ action: 'aktarma_hedefleri' }).then(function (d) {
+            aktarHedefler = d.hedefler || [];
+            aktarListeCiz();
+            $('aktarAra').focus();
+        }).catch(function (e) { $('aktarListe').innerHTML = '<div class="text-danger py-2"></div>'; $('aktarListe').firstChild.textContent = e.message; });
+    }
+
+    function aktar(h) {
+        var s = oturum;
+        if (!s || !s.isEstablished() || s._aktarim) return;
+        if (!confirm(h.ad + ' (' + h.dahili + ') temsilcisine aktarılsın mı?\nAçmazsa müşteri hattan düşer.')) return;
+        s._aktarim = { dahili: h.dahili, ad: h.ad, kabul: false };
+        $('aramaDurum').textContent = 'Aktarılıyor: ' + h.ad + '…';
+        log('Aktarılıyor: ' + h.ad + ' (' + h.dahili + ')');
+        kutular();
+        var geriAl = function (neden) {
+            if (s !== oturum) return; // görüşme zaten bitti
+            s._aktarim = null;
+            $('aramaDurum').textContent = 'Görüşmede';
+            log('Aktarılamadı: ' + neden);
+            kutular();
+        };
+        try {
+            var r = s.refer('sip:' + h.dahili + '@' + kimlik.sip_domain);
+            if (!r) { geriAl('görüşme aktarılabilir durumda değil'); return; }
+            // 202 Accepted: santral aktarımı üstlendi; ardından BYE ile bu bacak kapanır (bitti → aktarilan_dahili)
+            r.on('requestSucceeded', function () { s._aktarim.kabul = true; });
+            r.on('requestFailed', function (e) { geriAl('santral reddetti' + (e && e.response ? ' (' + e.response.status_code + ')' : '')); });
+            r.on('failed', function (e) { geriAl('hedef ulaşılamadı' + (e && e.status_line ? ' (' + e.status_line.status_code + ')' : '')); });
+        } catch (e) { geriAl(e.message); }
+    }
+
+    $('btnAktar').addEventListener('click', function () {
+        if ($('aktarKutu').classList.contains('d-none')) aktarAc(); else $('aktarKutu').classList.add('d-none');
+    });
+    $('btnAktarKapat').addEventListener('click', function () { $('aktarKutu').classList.add('d-none'); });
+    $('aktarAra').addEventListener('input', aktarListeCiz);
+
     $('btnAra').addEventListener('click', function () { ara($('numara').value); });
     $('numara').addEventListener('keydown', function (e) { if (e.key === 'Enter') ara(this.value); });
 

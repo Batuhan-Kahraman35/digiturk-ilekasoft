@@ -94,6 +94,10 @@ try {
         case 'otomatik_donus':
             santralDurumCevap(200, ['success' => true] + $servis->otomatikDonus($kid));
 
+        // Kör aktarma: telefon penceresindeki "Aktar" listesi
+        case 'aktarma_hedefleri':
+            santralDurumCevap(200, ['success' => true, 'hedefler' => $servis->aktarmaHedefleri($kid)]);
+
         case 'bekleyenler':
             if (!$servis->onayciDepartmanMi($departman)) santralDurumCevap(200, ['success' => true, 'talepler' => []]);
             santralDurumCevap(200, ['success' => true, 'talepler' => $servis->bekleyenler($kid, $departman)]);

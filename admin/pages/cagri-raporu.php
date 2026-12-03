@@ -161,7 +161,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ", array_merge($params, [$start, $len]));
 
                 foreach ($veri as &$v) {
-                    $v['sonuc_ad'] = (int)$v['cevaplandi'] === 1 ? 'Cevaplandı' : ($v['sonuc'] ? SantralAramaSonuc::etiket($v['sonuc']) : 'Cevaplanmadı');
+                    $v['sonuc_ad'] = (int)$v['cevaplandi'] === 1 ? ($v['sonuc'] === SantralAramaSonuc::AKTARILDI ? 'Cevaplandı · Aktarıldı' : 'Cevaplandı') : ($v['sonuc'] ? SantralAramaSonuc::etiket($v['sonuc']) : 'Cevaplanmadı');
                     // Ses kaydı ▶: dosya var, çağrıda ses oldu, kullanıcı dinleyebilir
                     $v['dinle'] = !empty($v['kayit']) && ((int)$v['calma'] + (int)$v['konusma']) > 0
                         && SantralKayit::dinleyebilirMi($db, $kid, $departman, $v['temsilci_id'] !== null ? (int)$v['temsilci_id'] : null);

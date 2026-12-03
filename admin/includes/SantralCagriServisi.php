@@ -151,6 +151,14 @@ final class SantralCagriServisi
         $durum = $sonuc !== null ? SantralAramaSonuc::durumBul($this->db, $sonuc) : null;
         $neden = mb_substr(trim((string)($c['neden'] ?? '')), 0, 250);
 
+        // Kör aktarma (panel telefonu): cevaplanıp başka dahiliye aktarılan çağrı. Sonucu (Dispo) aktarılan temsilci girer.
+        $aktarilan = substr(preg_replace('/\D/', '', (string)($c['aktarilan_dahili'] ?? '')), 0, 10);
+        if ($cevaplandi && $aktarilan !== '') {
+            $sonuc = SantralAramaSonuc::AKTARILDI;
+            $hedefAd = mb_substr(trim((string)($c['aktarilan_ad'] ?? '')), 0, 100);
+            $neden = mb_substr(($hedefAd !== '' ? $hedefAd . ' (' . $aktarilan . ')' : $aktarilan) . ' dahilisine aktarıldı', 0, 250);
+        }
+
         $basVerilen = !empty($c['baslangic']) ? DateTime::createFromFormat('Y-m-d H:i:s', (string)$c['baslangic']) : false;
         if ($basVerilen) {
             $bas   = $basVerilen;
@@ -217,7 +225,8 @@ final class SantralCagriServisi
         if (!$r) throw new InvalidArgumentException('Çağrı bulunamadı.');
 
         // Dispo yalnız panel telefonundaki görüşmede (CDR'dan gelen, panel dışı görüşmeye sonuç istenmez)
-        $dispo = (int)$r['cevaplandi'] === 1 && $r['gecmis_id'] === null && $r['basvuru_id'] !== null && $r['kaynak'] === 'panel';
+        $dispo = (int)$r['cevaplandi'] === 1 && $r['gecmis_id'] === null && $r['basvuru_id'] !== null && $r['kaynak'] === 'panel'
+              && $r['sonuc'] === null; // aktarılan çağrının sonucunu alan temsilci girer
         $adaylar = [];
         if ($dispo && !(int)$r['olusturuldu']) {
             $adaylar = $this->numaraBasvurulari(self::son10((string)$r['numara']), $kid);
@@ -244,7 +253,7 @@ final class SantralCagriServisi
             SELECT TOP 1 SantralCagrilari_id AS id FROM dbo.SantralCagrilari
             WHERE SantralCagrilari_Kullanici_id = ? AND SantralCagrilari_Cevaplandi = 1
               AND SantralCagrilari_IletisimGecmisi_id IS NULL AND SantralCagrilari_Basvuru_id IS NOT NULL
-              AND SantralCagrilari_Kaynak = 'panel'
+              AND SantralCagrilari_Kaynak = 'panel' AND SantralCagrilari_Sonuc IS NULL
             ORDER BY SantralCagrilari_id DESC
         ", [$kid]);
         return $r ? $this->ozet((int)$r['id'], $kid) : null;
@@ -364,18 +373,45 @@ final class SantralCagriServisi
                         WHERE SantralCagrilari_id = ?
                     ", [$c['uniqueid'], $c['kayit'] !== '' ? $c['kayit'] : null, (int)$panel['id']]);
                     $s['eslesen']++;
+                    $this->aktarimBacaklariniBagla($c, $son10, $dahiliKid);
                     continue;
                 }
 
                 $c["kaynak"] = "cdr";
                 if ($kuru) { $s["plan"][] = "EKLE $linkedid | $etiket"; $s["eklenen"]++; continue; }
                 $this->kaydet($c, $kid);
+                $this->aktarimBacaklariniBagla($c, $son10, $dahiliKid);
                 $s['eklenen']++;
             } catch (Throwable $e) {
                 $s['hatalar'][] = $linkedid . ': ' . $e->getMessage();
             }
         }
         return $s;
+    }
+
+    /**
+     * Kör aktarma: aynı linkedid'de ana kayıttan sonra çağrıyı açan diğer dahililer. Onların panel kaydına
+     * yalnız ses kaydı dosyası bağlanır (linkedid tekil, ana kayıtta kalır; tekrar çalışmada grup zaten işlenmiş sayılır).
+     */
+    private function aktarimBacaklariniBagla(array $c, string $son10, array $dahiliKid): void
+    {
+        if ($son10 === '' || empty($c['bacaklar']) || $c['kayit'] === '') return;
+        foreach ($c['bacaklar'] as $dahili) {
+            $bk = $dahiliKid[$dahili] ?? 0;
+            if (!$bk) continue;
+            $this->db->execute("
+                UPDATE dbo.SantralCagrilari
+                SET SantralCagrilari_KayitDosyasi = ?, GuncellemeTarihi = GETDATE()
+                WHERE SantralCagrilari_id = (
+                    SELECT TOP 1 SantralCagrilari_id FROM dbo.SantralCagrilari
+                    WHERE SantralCagrilari_Kaynak = 'panel' AND SantralCagrilari_Uniqueid IS NULL
+                      AND SantralCagrilari_KayitDosyasi IS NULL
+                      AND SantralCagrilari_Son10 = ? AND SantralCagrilari_Kullanici_id = ?
+                      AND SantralCagrilari_BaslangicTarihi BETWEEN DATEADD(SECOND, -?, ?) AND DATEADD(SECOND, ?, ?)
+                    ORDER BY SantralCagrilari_BaslangicTarihi
+                )
+            ", [$c['kayit'], $son10, $bk, self::CDR_ESLESME_SN, $c['baslangic'], self::CDR_ESLESME_SN, $c['bitis']]);
+        }
     }
 
     /**
@@ -399,18 +435,24 @@ final class SantralCagriServisi
         $kayit = '';
         foreach ($satirlar as $r) if (!empty($r['userfield'])) { $kayit = $r['userfield']; break; }
 
-        $cevap = null; $dahili = ''; $numara = ''; $enUzun = 0; $disp = '';
+        $cevap = null; $dahili = ''; $numara = ''; $enUzun = 0; $disp = ''; $bacaklar = [];
         foreach ($satirlar as $r) {
             $enUzun = max($enUzun, (int)$r['duration']);
             if ($yon === 'giden') {
                 if ($numara === '' && $r['dcontext'] === 'dis-arama') $numara = (string)$r['dst'];
                 if ($dahili === '') $dahili = $dahiliBul($r['channel']);
                 if ($r['disposition'] === 'ANSWERED' && (int)$r['billsec'] > 0 && str_contains((string)$r['dstchannel'], 'hat-')) $cevap = $r;
+                // Aktarım: müşteri bacağı personel bağlamında başka dahiliye çevrildi
+                $d = $dahiliBul($r['dstchannel']);
+                if ($d !== '' && $r['disposition'] === 'ANSWERED' && (int)$r['billsec'] > 0) $bacaklar[$d] = $d;
                 if ($r['lastapp'] === 'Dial' || $disp === '') $disp = (string)$r['disposition'];
             } else {
                 if ($numara === '') $numara = (string)$r['src'];
                 $d = $dahiliBul($r['dstchannel']);
-                if ($d !== '' && $r['disposition'] === 'ANSWERED' && (int)$r['billsec'] > 0) { $cevap = $r; $dahili = $d; }
+                if ($d !== '' && $r['disposition'] === 'ANSWERED' && (int)$r['billsec'] > 0) {
+                    // Aktarımda ilk açan ana kayıt, sonrakiler bacak
+                    if (!$cevap) { $cevap = $r; $dahili = $d; } elseif ($d !== $dahili) $bacaklar[$d] = $d;
+                }
             }
         }
         if ($numara === '') return null;
@@ -418,7 +460,10 @@ final class SantralCagriServisi
         $c = [
             'yon' => $yon, 'numara' => $numara, 'dahili' => $dahili, 'baslangic' => $bas, 'kayit' => $kayit,
             'cevaplandi' => $cevap ? 1 : 0,
+            'bitis' => max(array_column($satirlar, 'end')),
         ];
+        unset($bacaklar[$dahili]);
+        $c['bacaklar'] = array_values($bacaklar);
         if ($cevap) {
             $c['konusma_sn'] = (int)$cevap['billsec'];
             $c['calma_sn'] = $cevap['answer'] ? max(0, strtotime($cevap['answer']) - strtotime($bas)) : 0;
