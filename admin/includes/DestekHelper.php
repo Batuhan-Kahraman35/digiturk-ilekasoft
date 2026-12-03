@@ -332,4 +332,41 @@ class DestekHelper
             'eposta'    => self::eposta(),
         ], $files);
     }
+
+    /** Yalnız ekibin gördüğü iç not; ticket durumu değişmez, bildirim gitmez. */
+    public static function icNotEkle(int $ticketId, string $mesaj): array
+    {
+        return self::apiCall('reply_ticket', [
+            'ticket_id' => $ticketId,
+            'mesaj'     => $mesaj,
+            'ic_not'    => 1,
+            'kullanici' => self::kullaniciBilgisi(),
+            'eposta'    => self::eposta(),
+        ]);
+    }
+
+    /** Ticket durumunu değiştirir. Yalnız ticket_meta'da api_izinli = 1 olan durumlar kabul edilir. */
+    public static function durumGuncelle(int $ticketId, int $durumId): array
+    {
+        return self::apiCall('update_status', [
+            'ticket_id' => $ticketId,
+            'durum_id'  => $durumId,
+            'kullanici' => self::kullaniciBilgisi(),
+            'eposta'    => self::eposta(),
+        ]);
+    }
+
+    /**
+     * API ile seçilebilen ve ticket'ı kapatmayan ilk durum (destek tarafında "Çözüldü").
+     * ID sabit yazılmaz, destek sistemindeki tanımdan okunur. Bulunamazsa 0.
+     */
+    public static function cozumDurumId(): int
+    {
+        foreach (self::meta()['data']['durumlar'] ?? [] as $d) {
+            if ((int)($d['api_izinli'] ?? 0) === 1 && (int)($d['kapatma'] ?? 0) === 0) {
+                return (int)$d['id'];
+            }
+        }
+        return 0;
+    }
 }

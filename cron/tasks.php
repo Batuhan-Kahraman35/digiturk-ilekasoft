@@ -111,6 +111,99 @@ function cronLogBitir($db, int $logId, int $durum, string $sonuc, float $basZama
     ], ['CronCalismaLog_Id' => $logId]);
 
     if ($durum === 2) cronHataTalebiAc($db, $logId, $sonuc);
+    if ($durum === 1) cronHataTalebiCoz($db, $logId, $sonuc);
+}
+
+/**
+ * Hata talebi açılmış görev düzeldiyse talebi "Çözüldü" yapar (Örnek Destek API).
+ *
+ * - Aynı görev + zamanlayıcının son N bitmiş çalışması (bu dahil) başarılıysa ve hepsi
+ *   talebin açıldığı çalışmadan sonraysa düzelmiş sayılır. N = site_ayarlari_cron_hata_cozum_esik
+ *   (0 = otomatik çözme kapalı). Tek başarılı çalışmaya bakılmaz: aralıklı hatalarda (API kotası vb.)
+ *   talep boşuna kapanmasın.
+ * - Talebe iç not düşülür (bildirim gitmez), sonra durum değiştirilir. Kapalı veya zaten çözülmüş
+ *   talebe dokunulmaz.
+ * - İşlenen talep CronCalismaLog_TalepCozuldu = 1 ile işaretlenir; bağlantı hatasında işaretlenmez,
+ *   sonraki başarılı çalışmada tekrar denenir.
+ * Hiçbir koşulda exception fırlatmaz; görev logunu bozmaz.
+ */
+function cronHataTalebiCoz($db, int $logId, string $sonuc): void
+{
+    try {
+        $log = $db->fetchOne("
+            SELECT CronCalismaLog_GorevId AS gorevId, ISNULL(CronCalismaLog_ZamanlamaId, 0) AS zamanlamaId,
+                   CONVERT(VARCHAR(19), CronCalismaLog_BitisTarihi, 120) AS bitis
+            FROM CronCalismaLog WHERE CronCalismaLog_Id = ?", [$logId]);
+        if (!$log) return;
+        $gorevId = (int)$log['gorevId'];
+        $zamId   = (int)$log['zamanlamaId'];
+
+        // Ucuz ön kontrol (filtreli indeks): çözülmemiş talep yoksa her başarılı çalışmada başka sorgu yok
+        $talepler = $db->fetchAll("
+            SELECT CronCalismaLog_Id AS id, CronCalismaLog_TalepId AS talepId
+            FROM CronCalismaLog
+            WHERE CronCalismaLog_TalepId IS NOT NULL AND CronCalismaLog_TalepCozuldu = 0
+              AND CronCalismaLog_GorevId = ? AND ISNULL(CronCalismaLog_ZamanlamaId, 0) = ?
+              AND CronCalismaLog_Id < ?", [$gorevId, $zamId, $logId]);
+        if (!$talepler) return;
+
+        $ayar = $db->fetchOne("
+            SELECT TOP 1 site_ayarlari_cron_hata_kullanici_id AS kullanici,
+                         site_ayarlari_cron_hata_cozum_esik   AS esik
+            FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC");
+        $esik        = (int)($ayar['esik'] ?? 0);
+        $kullaniciId = (int)($ayar['kullanici'] ?? 0);
+        if ($esik <= 0 || $kullaniciId <= 0) return;
+
+        $son = $db->fetchAll("
+            SELECT TOP ({$esik}) CronCalismaLog_Id AS id, CronCalismaLog_CalismaDurum AS durum
+            FROM CronCalismaLog
+            WHERE CronCalismaLog_GorevId = ? AND ISNULL(CronCalismaLog_ZamanlamaId, 0) = ?
+              AND CronCalismaLog_CalismaDurum IN (1, 2) AND CronCalismaLog_Id <= ?
+            ORDER BY CronCalismaLog_Id DESC", [$gorevId, $zamId, $logId]);
+        $sonTalepLog = max(array_map(fn($t) => (int)$t['id'], $talepler));
+        if (count($son) < $esik) return;
+        foreach ($son as $s) {
+            if ((int)$s['durum'] !== 1 || (int)$s['id'] <= $sonTalepLog) return;
+        }
+
+        require_once dirname(__DIR__) . '/admin/includes/DestekHelper.php';
+        if (!DestekHelper::aktifMi() || !DestekHelper::kullaniciAta($kullaniciId)) return;
+        $cozumDurum = DestekHelper::cozumDurumId();
+        if ($cozumDurum <= 0) {
+            error_log('cronHataTalebiCoz: destek sisteminde API ile seçilebilen çözüm durumu yok.');
+            return;
+        }
+
+        $not = "Otomatik çözüldü: görev son {$esik} çalışmada hatasız tamamlandı.\n\n"
+             . "Son başarılı çalışma: #{$logId} ({$log['bitis']})\n"
+             . 'Sonuç: ' . mb_substr($sonuc, 0, 500) . "\n\n"
+             . "Aynı görev 24 saat içinde tekrar hata verirse yeni talep açılmaz; Cron Yönetimi → Çalışma Logları'ndan izlenir.";
+
+        foreach ($talepler as $t) {
+            $ticketId = (int)$t['talepId'];
+            if ($ticketId > 0) {
+                $d = DestekHelper::detay($ticketId);
+                if (!($d['success'] ?? false)) {
+                    // Bağlantı / geçici hata: işaretleme, sonraki başarılı çalışmada tekrar dene
+                    if (mb_stripos((string)($d['message'] ?? ''), 'bulunamadı') === false) {
+                        error_log("cronHataTalebiCoz: talep #{$ticketId} okunamadı: " . ($d['message'] ?? '-'));
+                        continue;
+                    }
+                } elseif ((int)($d['data']['Ticket_Durumlar_kapatma_durumu'] ?? 0) !== 1
+                       && (int)($d['data']['durum_id'] ?? 0) !== $cozumDurum) {
+                    DestekHelper::icNotEkle($ticketId, $not);
+                    $r = DestekHelper::durumGuncelle($ticketId, $cozumDurum);
+                    if (!($r['success'] ?? false)) {
+                        error_log("cronHataTalebiCoz: talep #{$ticketId} durumu değişmedi: " . ($r['message'] ?? '-'));
+                    }
+                }
+            }
+            $db->update('CronCalismaLog', ['CronCalismaLog_TalepCozuldu' => 1], ['CronCalismaLog_Id' => (int)$t['id']]);
+        }
+    } catch (Throwable $e) {
+        error_log('cronHataTalebiCoz: ' . $e->getMessage());
+    }
 }
 
 /**

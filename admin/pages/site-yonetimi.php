@@ -177,6 +177,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'site_ayarlari_cron_hata_kullanici_id' => (int)($_POST['cron_hata_kullanici_id'] ?? 0) ?: null,
                 'site_ayarlari_cron_hata_kategori_id'  => (int)($_POST['cron_hata_kategori_id']  ?? 0) ?: null,
                 'site_ayarlari_cron_hata_oncelik_id'   => (int)($_POST['cron_hata_oncelik_id']   ?? 0) ?: null,
+                'site_ayarlari_cron_hata_cozum_esik'   => min(50, max(0, (int)($_POST['cron_hata_cozum_esik'] ?? 0))),
                 'site_ayarlari_api_personel_id'        => (int)($_POST['api_personel_id']        ?? 0) ?: null,
                 'site_ayarlari_eposta_alan_adi'        => strtolower(ltrim(trim($_POST['eposta_alan_adi'] ?? ''), '@')) ?: null,
                 'site_ayarlari_guncelleme_tarihi' => date('Y-m-d H:i:s'),
@@ -695,6 +696,13 @@ $destekOncelikler  = $destekMeta['oncelikler']  ?? [];
                                             <?php if (!$destekKategoriler): ?>
                                             <div class="col-12"><div class="form-text text-warning mt-0 mb-3"><i class="bi bi-exclamation-triangle"></i> Destek API'den kategori/öncelik listesi alınamadı; önce API Key ve URL'yi kaydedin.</div></div>
                                             <?php endif; ?>
+                                            <div class="col-md-4">
+                                                <div class="mb-3">
+                                                    <label for="cron_hata_cozum_esik" class="form-label">Otomatik Çözme Eşiği</label>
+                                                    <input type="number" class="form-control" id="cron_hata_cozum_esik" name="cron_hata_cozum_esik" min="0" max="50" step="1">
+                                                    <div class="form-text">Görev art arda bu kadar başarılı çalışınca talep iç notla "Çözüldü" yapılır. 0 = kapalı</div>
+                                                </div>
+                                            </div>
                                             <div class="col-12"><div class="form-text mt-0 mb-3">Aynı görev + zamanlayıcı için 24 saatte en fazla bir talep açılır. Görev bazında kapatmak için Cron Yönetimi'ndeki "Hata Talebi" anahtarını kullanın.</div></div>
                                         </div>
 
@@ -921,7 +929,7 @@ $destekOncelikler  = $destekMeta['oncelikler']  ?? [];
                 'maintenance_message', 'log_level', 'log_retention_days',
                 'destek_api_key', 'destek_api_url',
                 'firma_adi', 'iletisim_eposta', 'callcenter_lead_url',
-                'cron_hata_kullanici_id', 'cron_hata_kategori_id', 'cron_hata_oncelik_id',
+                'cron_hata_kullanici_id', 'cron_hata_kategori_id', 'cron_hata_oncelik_id', 'cron_hata_cozum_esik',
                 'api_personel_id', 'eposta_alan_adi'
             ];
             
