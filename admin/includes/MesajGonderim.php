@@ -45,14 +45,39 @@ class MesajGonderim
     }
 
     /**
+     * HUMAN_AGENT etiketi Meta onaylı mı? (App Review "Human Agent" izni)
+     * EntegrasyonKanallari_Ayarlar JSON {"human_agent": true} — onay gelince elle işaretlenir.
+     * Onaysız etiketli gönderim (#100) "Önceden onay olmadan mesajlar HUMAN_AGENT ile etiketlenemez" döner.
+     */
+    public static function temsilciEtiketiOnayli(Database $db): bool
+    {
+        static $onay = null;
+        if ($onay !== null) return $onay;
+        $onay = false;
+        $satirlar = $db->fetchAll("
+            SELECT k.EntegrasyonKanallari_Ayarlar AS Ayarlar
+            FROM Entegrasyonlar e
+            JOIN EntegrasyonKanallari k ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id AND k.Durum = 1
+            WHERE e.Entegrasyonlar_Tip = 'meta' AND e.Durum = 1");
+        foreach ($satirlar as $r) {
+            $ayar = json_decode((string)($r['Ayarlar'] ?? ''), true) ?: [];
+            if (!empty($ayar['human_agent'])) { $onay = true; break; }
+        }
+        return $onay;
+    }
+
+    /**
      * Gönderim penceresi: ['izin'=>bool, 'etiket'=>null|'HUMAN_AGENT', 'aciklama'=>string]
      */
-    public static function pencere(?string $sonGelen): array
+    public static function pencere(?string $sonGelen, bool $etiketOnayli = false): array
     {
         if (!$sonGelen) return ['izin' => false, 'etiket' => null, 'aciklama' => 'Kişiden gelen mesaj yok; ilk mesajı biz başlatamayız.'];
         $gecen = time() - strtotime($sonGelen);
         if ($gecen <= self::PENCERE_SAAT * 3600) return ['izin' => true, 'etiket' => null, 'aciklama' => ''];
         if ($gecen <= self::ETIKET_GUN * 86400) {
+            if (!$etiketOnayli) {
+                return ['izin' => false, 'etiket' => null, 'aciklama' => 'Kişinin son mesajının üzerinden 24 saat geçti; Meta "temsilci yanıtı" izni onaylanmadığı için mesaj gönderilemiyor. Kişi yeniden yazınca yanıtlayabilirsiniz.'];
+            }
             return ['izin' => true, 'etiket' => 'HUMAN_AGENT', 'aciklama' => '24 saat geçti; mesaj "temsilci yanıtı" etiketiyle gider (7 güne kadar).'];
         }
         return ['izin' => false, 'etiket' => null, 'aciklama' => 'Son mesajın üzerinden 7 günden fazla geçti; Meta bu kişiye mesaj gönderilmesine izin vermiyor.'];
@@ -72,7 +97,7 @@ class MesajGonderim
             FROM MesajKonusmalari WHERE MesajKonusmalari_id = ? AND Durum = 1", [$konusmaId]);
         if (!$k) return self::sonuc(false, 'Konuşma bulunamadı.');
 
-        $p = self::pencere($k['MesajKonusmalari_SonGelenMesajTarihi'] ?? null);
+        $p = self::pencere($k['MesajKonusmalari_SonGelenMesajTarihi'] ?? null, self::temsilciEtiketiOnayli($db));
         if (!$p['izin']) return self::sonuc(false, $p['aciklama']);
 
         $cfg   = self::config($db);

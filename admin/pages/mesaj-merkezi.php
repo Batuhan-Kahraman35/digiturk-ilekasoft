@@ -95,6 +95,18 @@ $hesapIn    = $hesapIdler ? implode(',', $hesapIdler) : '0';   // tamsayı liste
 const KONUSMA_GIZLI = "(k.MesajKonusmalari_GizlemeTarihi IS NOT NULL AND (k.MesajKonusmalari_SonGelenMesajTarihi IS NULL
                         OR k.MesajKonusmalari_SonGelenMesajTarihi <= k.MesajKonusmalari_GizlemeTarihi))";
 
+/**
+ * Görünen ad yedekleri (yalnız gösterim, DB'deki kişi adına yazılmaz): profil adı yoksa bağlı başvurunun adı (alias b),
+ * o da yoksa form mesajındaki ad (alias fm, istemci ayrıştırır). Başvuru adı yalnız başvuru yetkisi olana döner.
+ */
+define('BASVURU_ADI_SQL', $basvuruYetki ? "NULLIF(LTRIM(RTRIM(CONCAT(b.Isim, ' ', b.Soyisim))), '')" : "CAST(NULL AS NVARCHAR(10))");
+const FORM_METNI_APPLY = "OUTER APPLY (
+        SELECT TOP 1 m.Mesajlar_Metin AS metin FROM Mesajlar m
+        WHERE ISNULL(k.MesajKonusmalari_KarsiTarafAdi, '') = '' AND k.MesajKonusmalari_FormTarihi IS NOT NULL
+          AND m.Mesajlar_Konusma_id = k.MesajKonusmalari_id AND m.Mesajlar_Gelen = 1 AND m.Mesajlar_Tur = 'text'
+          AND m.Mesajlar_MesajTarihi = k.MesajKonusmalari_FormTarihi
+        ORDER BY m.Mesajlar_id DESC) fm";
+
 /** Konuşma kapsam koşulu (alias k) */
 function konusmaKapsam(string $hesapIn, bool $kendiKisitli, int $benId): array
 {
@@ -195,9 +207,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     $rakam = preg_replace('/\D+/', '', $ara);
                     $rakam = ltrim(strlen($rakam) > 10 ? substr($rakam, -10) : $rakam, '0');   // 0532... / 90532... → 532...
                     $w[] = "(k.MesajKonusmalari_KarsiTarafAdi LIKE ? OR k.MesajKonusmalari_KarsiTarafKullaniciAdi LIKE ?
-                             OR k.MesajKonusmalari_SonMesajOzet LIKE ?" . ($rakam !== '' ? " OR k.MesajKonusmalari_Telefon LIKE ?" : '') . ")";
+                             OR k.MesajKonusmalari_SonMesajOzet LIKE ?" . ($rakam !== '' ? " OR k.MesajKonusmalari_Telefon LIKE ?" : '')
+                         . ($basvuruYetki ? " OR EXISTS (SELECT 1 FROM Basvurular bb WHERE bb.Basvurular_id = k.MesajKonusmalari_Basvurular_id
+                                                           AND CONCAT(bb.Isim, ' ', bb.Soyisim) LIKE ?)" : '') . ")";
                     array_push($p, $like, $like, $like);
                     if ($rakam !== '') $p[] = '%' . $rakam . '%';
+                    if ($basvuruYetki) $p[] = $like;
                 }
 
                 $start  = max(0, (int)($_POST['start'] ?? 0));
@@ -224,13 +239,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                            c.tanim_MesajKanallari_Kod AS kanal_kod, c.tanim_MesajKanallari_Simge AS simge, c.tanim_MesajKanallari_Renk AS renk,
                            h.MesajHesaplari_HesapAdi AS hesap_adi,
                            d.tanim_MesajKonusmaDurumlari_Adi AS durum_adi, d.tanim_MesajKonusmaDurumlari_Renk AS durum_renk,
-                           LTRIM(CONCAT(u.kullanici_ad, ' ', u.kullanici_soyad)) AS atanan_ad
+                           LTRIM(CONCAT(u.kullanici_ad, ' ', u.kullanici_soyad)) AS atanan_ad,
+                           " . BASVURU_ADI_SQL . " AS basvuru_adi, fm.metin AS form
                     FROM Sayfa s
                     JOIN MesajKonusmalari k ON k.MesajKonusmalari_id = s.id
                     JOIN MesajHesaplari h ON h.MesajHesaplari_id = k.MesajKonusmalari_Hesap_id
                     JOIN tanim_MesajKanallari c ON c.tanim_MesajKanallari_id = h.MesajHesaplari_Kanal_id
                     LEFT JOIN tanim_MesajKonusmaDurumlari d ON d.tanim_MesajKonusmaDurumlari_id = k.MesajKonusmalari_KonusmaDurum_id
                     LEFT JOIN kullanicilar u ON u.kullanici_id = k.MesajKonusmalari_AtananKullanici_id
+                    LEFT JOIN Basvurular b ON b.Basvurular_id = k.MesajKonusmalari_Basvurular_id
+                    " . FORM_METNI_APPLY . "
                     ORDER BY k.MesajKonusmalari_SonMesajTarihi DESC, k.MesajKonusmalari_id DESC",
                     array_merge($p, [$start, $length]));
 
@@ -281,7 +299,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                                              AND g.Mesajlar_MesajTarihi >= k.MesajKonusmalari_FormTarihi) THEN 1 ELSE 0 END AS yanitlandi,
                            c.tanim_MesajKanallari_Simge AS simge, c.tanim_MesajKanallari_Renk AS renk, h.MesajHesaplari_HesapAdi AS hesap_adi,
                            bd.BasvuruDurum_Mesaj AS basvuru_durum, bd.BasvuruDurum_Renk AS basvuru_renk,
-                           fm.metin AS form
+                           fm.metin AS form, " . BASVURU_ADI_SQL . " AS basvuru_adi
                     FROM Sayfa s
                     JOIN MesajKonusmalari k ON k.MesajKonusmalari_id = s.id
                     JOIN MesajHesaplari h ON h.MesajHesaplari_id = k.MesajKonusmalari_Hesap_id
@@ -380,14 +398,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                                CASE WHEN " . KONUSMA_GIZLI . " THEN 1 ELSE 0 END AS gizli,
                                c.tanim_MesajKanallari_Kod AS kanal_kod, c.tanim_MesajKanallari_Adi AS kanal, c.tanim_MesajKanallari_Simge AS simge,
                                c.tanim_MesajKanallari_Renk AS renk, h.MesajHesaplari_HesapAdi AS hesap_adi,
-                               LTRIM(CONCAT(b.Isim, ' ', b.Soyisim)) AS basvuru_ad, bd.BasvuruDurum_Mesaj AS basvuru_durum, bd.BasvuruDurum_Renk AS basvuru_renk
+                               LTRIM(CONCAT(b.Isim, ' ', b.Soyisim)) AS basvuru_ad, bd.BasvuruDurum_Mesaj AS basvuru_durum, bd.BasvuruDurum_Renk AS basvuru_renk,
+                               " . BASVURU_ADI_SQL . " AS basvuru_adi, fm.metin AS form
                         FROM MesajKonusmalari k
                         JOIN MesajHesaplari h ON h.MesajHesaplari_id = k.MesajKonusmalari_Hesap_id
                         JOIN tanim_MesajKanallari c ON c.tanim_MesajKanallari_id = h.MesajHesaplari_Kanal_id
                         LEFT JOIN Basvurular b ON b.Basvurular_id = k.MesajKonusmalari_Basvurular_id
                         LEFT JOIN BasvuruDurum bd ON bd.BasvuruDurum_id = b.BasvuruDurum_ID
+                        " . FORM_METNI_APPLY . "
                         WHERE k.MesajKonusmalari_id = ?", [$id]);
-                    $bilgi['pencere'] = MesajGonderim::pencere($bilgi['son_gelen'] ?? null);
+                    $bilgi['pencere'] = MesajGonderim::pencere($bilgi['son_gelen'] ?? null, MesajGonderim::temsilciEtiketiOnayli($db));
                     $bilgi['yorumlar'] = konusmaYorumlari($db, $k);
                     if (!$basvuruYetki) { unset($bilgi['basvuru_ad']); }
                 }
@@ -540,8 +560,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     )
                     SELECT y.MesajYorumlari_id AS id, y.MesajYorumlari_Metin AS metin, y.MesajYorumlari_KarsiTarafAdi AS yazan,
                            y.MesajYorumlari_GonderiID AS gonderi, y.MesajYorumlari_GonderiLink AS link, y.MesajYorumlari_Gizli AS gizli,
-                           y.MesajYorumlari_Yanitlandi AS yanitlandi, y.MesajYorumlari_Konusma_id AS konusma_id,
+                           y.MesajYorumlari_Yanitlandi AS yanitlandi, ISNULL(y.MesajYorumlari_Konusma_id, yk.id) AS konusma_id,
                            y.MesajYorumlari_Hesap_id AS hesap_id, h.MesajHesaplari_Kanal_id AS kanal_id,
+                           NULLIF(yk.ad, '') AS konusma_adi, " . BASVURU_ADI_SQL . " AS basvuru_adi,
                            CASE WHEN y.MesajYorumlari_GizlemeTarihi IS NULL THEN 0 ELSE 1 END AS panel_gizli,
                            CASE WHEN y.MesajYorumlari_OzelYanitTarihi IS NULL THEN 0 ELSE 1 END AS ozel,
                            CASE WHEN DATEDIFF(HOUR, y.MesajYorumlari_YorumTarihi, GETDATE()) <= 168 THEN 1 ELSE 0 END AS ozel_suresi,
@@ -560,6 +581,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                           AND r.MesajYorumlari_Gelen = 0 AND r.Durum = 1
                         ORDER BY r.MesajYorumlari_YorumTarihi DESC
                     ) yn
+                    -- Yorumcunun bu hesaptaki konuşması (IG: aynı kimlik, FB: özel mesajla bağlanan) → ad ve başvuru
+                    OUTER APPLY (
+                        SELECT TOP 1 kk.MesajKonusmalari_id AS id, kk.MesajKonusmalari_KarsiTarafAdi AS ad, kk.MesajKonusmalari_Basvurular_id AS bid
+                        FROM MesajKonusmalari kk
+                        WHERE kk.MesajKonusmalari_Hesap_id = y.MesajYorumlari_Hesap_id AND kk.Durum = 1
+                          AND kk.MesajKonusmalari_Hesap_id IN ($hesapIn)
+                          AND (kk.MesajKonusmalari_id = y.MesajYorumlari_Konusma_id OR kk.MesajKonusmalari_KarsiTarafID = y.MesajYorumlari_KarsiTarafID)
+                        ORDER BY CASE WHEN kk.MesajKonusmalari_id = y.MesajYorumlari_Konusma_id THEN 0 ELSE 1 END
+                    ) yk
+                    LEFT JOIN Basvurular b ON b.Basvurular_id = yk.bid
                     ORDER BY y.MesajYorumlari_YorumTarihi DESC, y.MesajYorumlari_id DESC",
                     array_merge($p, [$start, $length]));
 
@@ -793,7 +824,9 @@ if (in_array('IG', array_column($hesaplar, 'kod'), true)) {
         : ['bi-exclamation-triangle text-danger', 'Instagram senkronu kapalı', 'Aktif mesaj_senkron zamanlayıcısı yok; müşteri DM\'leri panele gelmiyor (Cron Yönetimi).'];
 }
 $kisitlar[] = ['bi-send', 'Gönderim pilot aşamada', 'Yalnız metin gönderilebilir (fotoğraf / dosya yok). Instagram\'da gerçek müşteriye gönderim App Review sonrası kesinleşecek; başarısız mesaj kırmızı "Hata" ile işaretlenir.'];
-$kisitlar[] = ['bi-clock-history', 'Meta mesajlaşma kuralları', 'Son müşteri mesajından 24 saat sonra yanıt yalnız 7 güne kadar "Temsilci" etiketiyle gider, sonrası gönderilemez. Yoruma özel mesaj 7 gün içinde ve bir kez gönderilebilir.'];
+$kisitlar[] = ['bi-clock-history', 'Meta mesajlaşma kuralları', MesajGonderim::temsilciEtiketiOnayli($db)
+    ? 'Son müşteri mesajından 24 saat sonra yanıt yalnız 7 güne kadar "Temsilci" etiketiyle gider, sonrası gönderilemez. Yoruma özel mesaj 7 gün içinde ve bir kez gönderilebilir.'
+    : 'Son müşteri mesajından 24 saat sonra mesaj gönderilemez: "Temsilci yanıtı" (Human Agent) izni Meta onayı bekliyor. Kişi yeniden yazınca 24 saatlik pencere açılır. Yoruma özel mesaj 7 gün içinde ve bir kez gönderilebilir.'];
 $otoSablon = (int)($db->fetchOne("SELECT COUNT(*) AS c FROM MesajSablonlari s JOIN tanim_MesajSablonTurleri t ON t.tanim_MesajSablonTurleri_id = s.MesajSablonlari_Tur_id
                                   WHERE s.Durum = 1 AND t.tanim_MesajSablonTurleri_Otomatik = 1")['c'] ?? 0);
 $kisitlar[] = ['bi-robot', 'Otomatik gönderim henüz devrede değil', 'İlk mesaj yanıtı, satış sonrası memnuniyet mesajı ve yorumlara anahtar kelimeyle özel yanıt sonraki aşamada'
@@ -1347,14 +1380,14 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
 
     // ─── Konuşma listesi ───
     function konusmaSatir(r) {
-        const ad = r.ad || (r.kadi ? '@' + r.kadi : 'İsimsiz kişi');
+        const kisi = kisiAdi(r), ad = kisi.ad;
         const ok = +r.okunmamis > 0;
         return `<div class="mm-konusma ${ok ? 'mm-okunmamis' : ''} ${+r.id === aktifId ? 'aktif' : ''} ${+r.gizli ? 'opacity-50' : ''}" data-id="${+r.id}">
             <div class="mm-avatar" style="background:${esc(r.renk || '#6c757d')}">${esc(harf(ad))}
                 <span class="mm-kanal" style="color:${esc(r.renk || '#6c757d')}"><i class="${esc(r.simge || 'bi bi-chat')}"></i></span></div>
             <div class="flex-grow-1 overflow-hidden">
                 <div class="d-flex justify-content-between gap-2">
-                    <span class="mm-ad text-truncate">${esc(ad)}</span>
+                    <span class="mm-ad text-truncate">${adHtml(kisi)}</span>
                     <small class="text-muted flex-shrink-0">${esc(zaman(r.son_tarih, true))}</small>
                 </div>
                 <div class="d-flex justify-content-between gap-2 align-items-center">
@@ -1462,8 +1495,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
     }
 
     function bilgiGoster(b) {
-        const ad = b.ad || (b.kadi ? '@' + b.kadi : 'İsimsiz kişi');
-        $('#sAd').html(`<i class="${esc(b.simge)}" style="color:${esc(b.renk)}"></i> ${esc(ad)}`);
+        $('#sAd').html(`<i class="${esc(b.simge)}" style="color:${esc(b.renk)}"></i> ${adHtml(kisiAdi(b))}`);
         $('#sAlt').html([b.kadi ? '@' + esc(b.kadi) : '', esc(b.hesap_adi)].filter(Boolean).join(' · '));
 
         guncelleniyor = true;
@@ -1546,6 +1578,20 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         }).join('') + '</div>';
     }
 
+    // Görünen ad: profil adı → bağlı başvurunun adı → formdaki ad → @kullanıcıadı → "İsimsiz kişi" (yalnız gösterim)
+    function kisiAdi(r) {
+        if (r.ad) return { ad: r.ad, kaynak: '' };
+        if (r.basvuru_adi) return { ad: r.basvuru_adi, kaynak: 'basvuru' };
+        const f = formAdi(r.form);
+        if (f) return { ad: f, kaynak: 'form' };
+        if (r.kadi) return { ad: '@' + r.kadi, kaynak: 'kadi' };
+        return { ad: 'İsimsiz kişi', kaynak: 'yok' };
+    }
+    const AD_KAYNAK = { basvuru: ['bi-person-vcard', 'Ad başvurudan alındı'], form: ['bi-ui-checks', 'Ad formdan alındı'] };
+    function adHtml(k) {
+        const i = AD_KAYNAK[k.kaynak];
+        return esc(k.ad) + (i ? ` <i class="bi ${i[0]} text-muted small" title="${i[1]}"></i>` : '');
+    }
     // Profil adı gelmeyen (geliştirme modu) form konuşmalarında ad, formdaki ad-soyad sorusundan alınır
     function formAdi(metin) {
         const m = /^(?:full name|ad[ıi]? ?soyad[ıi]?|isim soyisim)\s*:\s*(.+)$/imu.exec(String(metin || ''));
@@ -1563,7 +1609,10 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             .replace(/\{ad\}/g, tam.split(/\s+/)[0] || '')
             .replace(/[ \t]+([,.!?])/g, '$1').replace(/[ \t]{2,}/g, ' ');
     }
-    const konusmaKisiAd = () => aktifBilgi ? (aktifBilgi.ad || '') : '';
+    // Şablon {ad} için gerçek ad (kullanıcı adı / "İsimsiz kişi" değil)
+    const konusmaKisiAd = () => { if (!aktifBilgi) return ''; const k = kisiAdi(aktifBilgi); return ['', 'basvuru', 'form'].includes(k.kaynak) ? k.ad : ''; };
+    // IG'de yorumcu alanı kullanıcı adıdır; gerçek ad için önce konuşmadaki ad, sonra başvuru adı
+    const yorumKisiAd = y => (y && (y.konusma_adi || y.basvuru_adi || y.yazan)) || '';
 
     // Açık konuşmanın / yorumun hesabına ve kanalına uyan şablonlar
     function sablonListesi(hesapId, kanalId, turler) {
@@ -1774,7 +1823,9 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             columns: [
                 { data: 'tarih', render: d => `<span class="text-nowrap">${esc(zaman(d))}</span>` },
                 { data: 'hesap_adi', render: (d, t, r) => `<i class="${esc(r.simge)}" style="color:${esc(r.renk)}"></i> ${esc(d)}` },
-                { data: 'yazan', render: d => esc(d || '-') },
+                { data: 'yazan', render: (d, t, r) => d ? esc(d)
+                    : (r.konusma_adi ? esc(r.konusma_adi)
+                    : (r.basvuru_adi ? adHtml({ ad: r.basvuru_adi, kaynak: 'basvuru' }) : '<span class="text-muted">-</span>')) },
                 { data: 'metin', render: (d, t, r) => `<div style="white-space:pre-wrap">${linkle(d || '')}</div>`
                     + (r.yanit ? `<div class="small text-muted mt-1 ps-2 border-start"><i class="bi bi-reply"></i> ${esc(r.yanit)}${r.yanitlayan ? ' — ' + esc(r.yanitlayan) : ''}</div>` : '')
                     + (r.link ? `<a class="small" href="${esc(r.link)}" target="_blank" rel="noopener">Gönderiyi aç</a>` : '') },
@@ -1800,7 +1851,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             columns: [
                 { data: 'tarih', render: d => `<span class="text-nowrap">${esc(zaman(d))}</span>` },
                 { data: 'hesap_adi', render: (d, t, r) => `<i class="${esc(r.simge)}" style="color:${esc(r.renk)}"></i> ${esc(d)}` },
-                { data: null, render: (d, t, r) => `<div>${esc(r.ad || formAdi(r.form) || (r.kadi ? '@' + r.kadi : 'İsimsiz kişi'))}</div>`
+                { data: null, render: (d, t, r) => `<div>${adHtml(kisiAdi(r))}</div>`
                     + (r.telefon ? `<div class="small text-muted text-nowrap"><i class="bi bi-telephone"></i> ${esc(telefonFmt(r.telefon))}</div>` : '') },
                 { data: 'form', render: d => formCevaplari(d) },
                 { data: null, render: (d, t, r) => r.basvuru_id
@@ -1856,11 +1907,11 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         $('#yorumTable').on('click', '.yorum-yanitla', function () { yorumModalAc(yorumTable.row($(this).closest('tr')).data()); });
         $('#mesajlar').on('click', '.mm-yorum-yanitla', function () {
             const y = ((aktifBilgi && aktifBilgi.yorumlar) || []).find(x => +x.id === +$(this).data('id'));
-            if (y) yorumModalAc(y);
+            if (y) yorumModalAc(Object.assign({}, y, { konusma_adi: konusmaKisiAd() }));   // sohbetten: ad konuşmadan
         });
         function yorumModalAc(y) {
             aktifYorum = y;
-            $('#yorumOzet').html(`<b>${esc(aktifYorum.yazan || '')}</b>: ${esc(aktifYorum.metin || '')}`);
+            $('#yorumOzet').html(`<b>${esc(yorumKisiAd(aktifYorum))}</b>: ${esc(aktifYorum.metin || '')}`);
             $('#yorumMetin').val('');
             yorumSablonlari();
             const ozelOlur = !+aktifYorum.ozel && +aktifYorum.ozel_suresi;
@@ -1869,9 +1920,9 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         }
         $('#yorumAcikBtn').on('click', () => yorumYanitla('acik'));
         $('#yorumOzelBtn').on('click', () => yorumYanitla('ozel'));
-        $('#yorumSablon').on('change', function () { if (this.value) $('#yorumMetin').val(sablonMetni(this.value, aktifYorum ? aktifYorum.yazan : '')); });
+        $('#yorumSablon').on('change', function () { if (this.value) $('#yorumMetin').val(sablonMetni(this.value, yorumKisiAd(aktifYorum))); });
         $('#yorumMetin').on('keydown', e => {
-            if ((e.key === ' ' || e.key === 'Tab' || e.key === 'Enter') && kisaKodUygula($('#yorumMetin'), $('#yorumSablon'), aktifYorum ? aktifYorum.yazan : '')) e.preventDefault();
+            if ((e.key === ' ' || e.key === 'Tab' || e.key === 'Enter') && kisaKodUygula($('#yorumMetin'), $('#yorumSablon'), yorumKisiAd(aktifYorum))) e.preventDefault();
         });
 
         // Şablonlar sekmesi
