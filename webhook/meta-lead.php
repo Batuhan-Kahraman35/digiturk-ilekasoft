@@ -108,6 +108,17 @@ $islenen = 0;
 foreach (($payload['entry'] ?? []) as $entry) {
     $pageId = (string)($entry['id'] ?? '');
 
+    // Mesaj Merkezi (Messenger DM + sayfa yorumları). Lead akışından bağımsız:
+    // sınıf yüklenemese veya hata verse bile aşağıdaki leadgen işleme etkilenmez.
+    if (!empty($entry['messaging']) || in_array('feed', array_column($entry['changes'] ?? [], 'field'), true)) {
+        try {
+            require_once __DIR__ . '/../admin/includes/MesajMerkezi.php';
+            MesajMerkezi::isleEntry($db, $entry, $cfg);
+        } catch (Throwable $e) {
+            whLog('MesajMerkezi HATA sayfa=' . $pageId . ' ' . $e->getMessage());
+        }
+    }
+
     foreach (($entry['changes'] ?? []) as $change) {
         if (($change['field'] ?? '') !== 'leadgen') continue;
         $v = $change['value'] ?? [];

@@ -8,6 +8,7 @@ require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/MetaReklamSync.php';
 require_once __DIR__ . '/../includes/LeadFormKural.php';
+require_once __DIR__ . '/../includes/MetaAbonelik.php';
 
 requireAuth();
 
@@ -186,6 +187,11 @@ function mtGraphAll($baseURL, $path, $params, $token, $secret) {
         $guv++;
     }
     return ['rows' => $tum, 'err' => $err];
+}
+
+/** Abonelik: mevcut alanları koruyarak (bkz. includes/MetaAbonelik.php) */
+function mtSayfaAboneEt($baseURL, $pageId, $pgToken, $secret, array $eklenecek = ['leadgen']) {
+    return MetaAbonelik::aboneEt((string)$baseURL, (string)$pageId, (string)$pgToken, (string)$secret, $eklenecek);
 }
 
 function mtMaske($t) {
@@ -1408,23 +1414,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $subMesaj = null;
                 if ($doSub) {
                     if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Abone etme için düzenleme yetkiniz yok.']); break; }
-                    $ch = curl_init($baseURL . '/' . $pageId . '/subscribed_apps');
-                    curl_setopt_array($ch, [
-                        CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 60, CURLOPT_SSL_VERIFYPEER => false,
-                        CURLOPT_POST => true,
-                        CURLOPT_POSTFIELDS => http_build_query([
-                            'subscribed_fields' => 'leadgen',
-                            'access_token'      => $pgToken,
-                            'appsecret_proof'   => mtProof($pgToken, $secret),
-                        ]),
-                    ]);
-                    $c = curl_exec($ch); $kod = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    $sonuc = json_decode($c, true) ?: [];
-                    if (!($kod >= 200 && $kod < 300)) {
-                        echo json_encode(['success' => false, 'message' => 'Abone etme başarısız: ' . ($sonuc['error']['message'] ?? ('HTTP ' . $kod))]);
+                    $sonuc = mtSayfaAboneEt($baseURL, $pageId, $pgToken, $secret, ['leadgen']);
+                    if (!$sonuc['ok']) {
+                        echo json_encode(['success' => false, 'message' => 'Abone etme başarısız: ' . $sonuc['mesaj']]);
                         break;
                     }
-                    $subMesaj = 'Sayfa leadgen webhook\'una abone edildi.';
+                    $subMesaj = 'Sayfa leadgen webhook\'una abone edildi (alanlar: ' . implode(', ', $sonuc['alanlar']) . ').';
                 }
 
                 // Güncel abonelik durumu
@@ -1557,18 +1552,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         }
                         // Abone etme (yalnızca istenirse — yazma işlemi)
                         if ($doSub && !$pgLeadgenAbone) {
-                            $ch = curl_init($baseURL . '/' . $pageIdT . '/subscribed_apps');
-                            curl_setopt_array($ch, [
-                                CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 60, CURLOPT_SSL_VERIFYPEER => false,
-                                CURLOPT_POST => true,
-                                CURLOPT_POSTFIELDS => http_build_query([
-                                    'subscribed_fields' => 'leadgen',
-                                    'access_token'      => $pgToken,
-                                    'appsecret_proof'   => mtProof($pgToken, $secret),
-                                ]),
-                            ]);
-                            $c = curl_exec($ch); $kod = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                            $subYapildi = ['ok' => ($kod >= 200 && $kod < 300), 'data' => json_decode($c, true) ?: [], 'kod' => $kod];
+                            $subYapildi = mtSayfaAboneEt($baseURL, $pageIdT, $pgToken, $secret, ['leadgen']);
                             if (!empty($subYapildi['ok'])) $pgLeadgenAbone = true;
                         }
                     }
@@ -1740,7 +1724,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <button type="button" class="btn btn-sm btn-danger ms-2 py-0" onclick="baglantiTestiCalistir(true)">Şimdi leadgen'e abone et</button>
                         <?php endif; ?>
                         <?php if ($subYapildi !== null): ?>
-                            <div class="mt-1"><?= $subYapildi['ok'] ? '<span class="text-success fw-semibold">Abone edildi ✓</span>' : '<span class="text-danger fw-semibold">Abone HATA — ' . $h($subYapildi['data']['error']['message'] ?? ('HTTP ' . $subYapildi['kod'])) . '</span>' ?></div>
+                            <div class="mt-1"><?= $subYapildi['ok'] ? '<span class="text-success fw-semibold">Abone edildi ✓</span>' : '<span class="text-danger fw-semibold">Abone HATA — ' . $h($subYapildi['mesaj'] ?? ('HTTP ' . $subYapildi['kod'])) . '</span>' ?></div>
                         <?php endif; ?>
                     </div>
                     <?php endif; ?>
@@ -1853,6 +1837,10 @@ $canDel  = $permissions['can_delete'] ? 'true' : 'false';
                     </button>
                     <a class="btn btn-primary flex-shrink-0" href="/oauth/meta-baglan.php">
                         <i class="bi bi-facebook"></i> Facebook ile Bağlan
+                    </a>
+                    <a class="btn btn-outline-danger flex-shrink-0" href="/oauth/instagram-baglan.php"
+                       title="Mesaj Merkezi: Instagram DM ve yorumları için hesap bağlar (Facebook sayfası gerekmez)">
+                        <i class="bi bi-instagram"></i> Instagram ile Bağlan
                     </a>
                 </div>
                 <?php endif; ?>
@@ -2310,6 +2298,7 @@ $(function () {
     loadBirimler();
     listele('platform');
     metaBaglanSonuc();
+    igBaglanSonuc();
 
     // Diğer sekmeler ilk açılışta yüklensin
     const yuklendi = { platform: true };
@@ -2775,6 +2764,32 @@ function metaBaglanSonuc() {
         Swal.fire('İptal', 'Facebook izni verilmedi.', 'info');
     } else {
         Swal.fire('Hata', 'Bağlantı başarısız (' + (p.get('mesaj') || 'bilinmeyen') + ').', 'error');
+    }
+    history.replaceState(null, '', pageUrl);
+}
+
+// Instagram (Unified login) OAuth dönüşü
+function igBaglanSonuc() {
+    const p = new URLSearchParams(window.location.search);
+    const d = p.get('ig_baglan');
+    if (!d) return;
+    const hatalar = {
+        state: 'Güvenlik doğrulaması başarısız, tekrar deneyin',
+        config: 'Instagram ayarı (ig_config_id) bulunamadı',
+        token: 'Meta token vermedi',
+        hesap_yok: 'Pencerede hiç Instagram hesabı seçilmedi',
+        kanal: 'Instagram mesaj kanalı tanımı yok',
+        kayit: 'Hesaplar kaydedilemedi'
+    };
+    if (d === 'ok') {
+        Swal.fire({ icon: 'success', title: 'Instagram Bağlandı',
+            html: `<b>${enc(p.get('hesap') || '0')}</b> hesap kaydedildi, <b>${enc(p.get('abone') || '0')}</b> tanesi mesaj/yorum bildirimlerine abone oldu.`
+                + (p.get('adlar') ? `<div class="small text-muted mt-2">${enc(p.get('adlar'))}</div>` : '') });
+    } else if (d === 'iptal') {
+        Swal.fire('İptal', 'Instagram izni verilmedi.', 'info');
+    } else {
+        const m = p.get('mesaj') || '';
+        Swal.fire('Hata', 'Instagram bağlantısı başarısız: ' + enc(hatalar[m] || m || 'bilinmeyen'), 'error');
     }
     history.replaceState(null, '', pageUrl);
 }

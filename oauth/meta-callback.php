@@ -10,6 +10,7 @@
 require_once __DIR__ . '/../admin/auth.php';
 requireAuth();
 require_once __DIR__ . '/../admin/includes/SiteAyarHelper.php';
+require_once __DIR__ . '/../admin/includes/MetaAbonelik.php';
 
 define('META_REDIRECT_URI', SiteAyarHelper::metaRedirectUri());
 const META_DONUS = '/admin/reklam-yonetimi';
@@ -183,13 +184,9 @@ foreach ($pages as $p) {
     }
     $kaydedilen++;
 
-    // leadgen subscribe
-    $s = gPost($baseURL . '/' . $pid . '/subscribed_apps', [
-        'subscribed_fields' => 'leadgen',
-        'access_token'      => $pt,
-        'appsecret_proof'   => proof($pt, $secret),
-    ]);
-    if (!empty($s['success'])) $abone++;
+    // leadgen subscribe — mevcut alanlar (messages/feed) korunur
+    $s = MetaAbonelik::aboneEt($baseURL, $pid, $pt, $secret, ['leadgen']);
+    if ($s['ok']) $abone++;
 }
 
 donus('ok', ['sayfa' => $kaydedilen, 'abone' => $abone]);

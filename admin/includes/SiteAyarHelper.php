@@ -73,4 +73,10 @@ class SiteAyarHelper
     {
         return self::kokUrl() . '/oauth/meta-callback.php';
     }
+
+    /** Instagram (Unified login) OAuth dönüş adresi (Meta App → Instagram API → Unified login'de kayıtlı olmalı) */
+    public static function instagramRedirectUri(): string
+    {
+        return self::kokUrl() . '/oauth/instagram-callback.php';
+    }
 }

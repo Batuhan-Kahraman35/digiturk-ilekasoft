@@ -5326,8 +5326,46 @@ function gorevMetaIslemler(array $params, $db): array
         'eksik_lead' => gorevMetaEksikLead($params, $db),
         'saglik'     => gorevMetaLeadSaglik($params, $db),
         'donusum'    => gorevReklamDonusumBildir($params, $db),
-        default      => ['durum' => 2, 'sonuc' => "Geçersiz Meta işlemi: '{$islem}' (senkron | harcama | borc | kisitlama | eksik_lead | saglik | donusum)", 'cikti' => ''],
+        'mesaj_senkron' => gorevMetaMesajSenkron($params, $db),
+        default      => ['durum' => 2, 'sonuc' => "Geçersiz Meta işlemi: '{$islem}' (senkron | harcama | borc | kisitlama | eksik_lead | saglik | donusum | mesaj_senkron)", 'cikti' => ''],
     };
+}
+
+/**
+ * Instagram DM senkronu: geliştirme modunda webhook'u gelmeyen gerçek müşteri DM'lerini
+ * /{ig}/conversations'tan çekip Mesaj Merkezi'ne yazar (MesajSenkron::instagram).
+ * Webhook ile aynı mesaj kimliğini kullandığı için App Review sonrası da çift kayıt oluşmaz.
+ *
+ * params: gun (geriye en fazla, vars. 30), tam (vars. 1; 0 = art arda 5 güncel konuşmada dur),
+ *         limit (tur başına Graph isteği, vars. 40), dry (1 = yalnız listele, kayıt yok)
+ * Kota koruması: bütçe dolunca / Meta kullanımı %60'ı geçince / hız sınırı hatasında tur durur (hata sayılmaz).
+ */
+function gorevMetaMesajSenkron(array $params, $db): array
+{
+    ob_start();
+    set_time_limit(900);
+    $isDry = !empty($params['dry']);
+    $L = function (string $m) use ($isDry) { echo '[' . date('H:i:s') . '] ' . ($isDry ? '[DRY] ' : '') . $m . PHP_EOL; };
+
+    try {
+        require_once dirname(__DIR__) . '/admin/includes/MesajSenkron.php';
+        $o = MesajSenkron::instagram($db, [
+            'gun'        => (int)($params['gun'] ?? 30) ?: 30,
+            'tam'        => ($params['tam'] ?? '1') !== '0',
+            'maks_istek' => (int)($params['limit'] ?? 40) ?: 40,
+            'dry'        => $isDry,
+            'log'        => $L,
+        ]);
+        $sonuc = sprintf('Hesap: %d, değişen konuşma: %d (yeni %d), kaydedilen mesaj: %d, istek: %d',
+                         $o['hesap'], $o['konusma'], $o['yeniKonusma'], $o['mesaj'], $o['istek'])
+               . ($o['limit'] ? ' | Durdu: ' . $o['limit'] : '')
+               . ($o['hata'] ? ' | Hatalar: ' . implode(' ; ', $o['hata']) : '');
+        $L($sonuc);
+        return ['durum' => $o['hata'] ? 2 : 1, 'sonuc' => $sonuc, 'cikti' => ob_get_clean()];
+    } catch (Throwable $e) {
+        $L('HATA: ' . $e->getMessage());
+        return ['durum' => 2, 'sonuc' => $e->getMessage(), 'cikti' => ob_get_clean()];
+    }
 }
 
 /**

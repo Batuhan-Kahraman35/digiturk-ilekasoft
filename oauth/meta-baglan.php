@@ -15,7 +15,9 @@ requireAuth();
 require_once __DIR__ . '/../admin/includes/SiteAyarHelper.php';
 
 define('META_REDIRECT_URI', SiteAyarHelper::metaRedirectUri());
-const META_SCOPES = 'pages_show_list,pages_manage_metadata,pages_manage_ads,leads_retrieval,pages_read_engagement,business_management';
+// Mesaj Merkezi: pages_messaging (Messenger DM), pages_manage_engagement (yorum yanıtı/gizleme),
+// pages_read_user_content (yorum okuma — pages_manage_engagement'ın Meta tarafı ön koşulu)
+const META_SCOPES = 'pages_show_list,pages_manage_metadata,pages_manage_ads,leads_retrieval,pages_read_engagement,business_management,pages_messaging,pages_manage_engagement,pages_read_user_content';
 
 $db = Database::getInstance();
 
