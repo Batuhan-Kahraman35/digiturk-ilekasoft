@@ -1654,6 +1654,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         const altta = $m[0].scrollHeight - $m.scrollTop() - $m.innerHeight() < 80;
         let sonGun = $m.find('.mm-balon, .mm-yorum-kart').last().data('gun') || '';
         liste.forEach(m => {
+            if (!m._yorum && $m.find(`.mm-balon[data-id="${+m.id}"]`).length) return;   // eşzamanlı çekimde aynı mesaj iki kez eklenmesin
             const gun = (m.tarih || '').slice(0, 10);
             if (gun && gun !== sonGun) { $m.append(`<div class="mm-gun">${esc(new Date(gun).toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric' }))}</div>`); sonGun = gun; }
             if (m._yorum) { $m.append(yorumKartHtml(m)); return; }      // yorum kartı: sonMesajId'yi etkilemez
