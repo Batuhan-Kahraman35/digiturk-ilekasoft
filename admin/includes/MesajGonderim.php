@@ -142,10 +142,11 @@ class MesajGonderim
         $id = self::mesajKaydet($db, $satir, $mid, $kullaniciId, $sablonId, $otomatik, $p['etiket']);
         $db->execute("
             UPDATE MesajKonusmalari SET
-                MesajKonusmalari_SonMesajTarihi = ?, MesajKonusmalari_SonMesajOzet = ?, MesajKonusmalari_OkunmamisSayisi = 0,
+                MesajKonusmalari_SonMesajTarihi = ?, MesajKonusmalari_SonMesajOzet = ?,
+                MesajKonusmalari_OkunmamisSayisi = CASE WHEN ? = 1 THEN MesajKonusmalari_OkunmamisSayisi ELSE 0 END,
                 GuncelleyenKullanici = ?, GuncellemeTarihi = ?
             WHERE MesajKonusmalari_id = ?",
-            [$now, mb_substr(preg_replace('/\s+/u', ' ', $metin), 0, 200), $kullaniciId ?: 1, $now, $konusmaId]);
+            [$now, mb_substr(preg_replace('/\s+/u', ' ', $metin), 0, 200), $otomatik ? 1 : 0, $kullaniciId ?: 1, $now, $konusmaId]);
         if ($sablonId) self::sablonSay($db, $sablonId);
 
         return self::sonuc(true, 'Mesaj gönderildi.', $id);
@@ -208,7 +209,7 @@ class MesajGonderim
     }
 
     /** Yorum sahibine DM (özel yanıt) — yorum başına 1 kez, 7 gün içinde */
-    public static function ozelYanit(Database $db, int $yorumId, string $metin, int $kullaniciId, ?int $sablonId = null): array
+    public static function ozelYanit(Database $db, int $yorumId, string $metin, int $kullaniciId, ?int $sablonId = null, bool $otomatik = false): array
     {
         $metin = trim($metin);
         if ($metin === '') return self::sonuc(false, 'Mesaj boş olamaz.');
@@ -238,23 +239,24 @@ class MesajGonderim
         }
 
         $now       = date('Y-m-d H:i:s');
+        $mesajId   = null;
         $konusmaId = $karsi !== '' ? self::konusmaBulAc($db, (int)$y['MesajYorumlari_Hesap_id'], $karsi, $y['MesajYorumlari_KarsiTarafAdi'] ?? null, $kullaniciId) : null;
         if ($konusmaId) {
-            self::mesajKaydet($db, [
+            $mesajId = self::mesajKaydet($db, [
                 'Mesajlar_Konusma_id'           => $konusmaId,
                 'Mesajlar_PlatformMesajID'      => $mid,
                 'Mesajlar_Gelen'                => 0,
                 'Mesajlar_Tur'                  => 'text',
                 'Mesajlar_Metin'                => $metin,
                 'Mesajlar_Sablon_id'            => $sablonId ?: null,
-                'Mesajlar_Otomatik'             => 0,
+                'Mesajlar_Otomatik'             => $otomatik ? 1 : 0,
                 'Mesajlar_GonderenKullanici_id' => $kullaniciId ?: null,
                 'Mesajlar_MesajDurum_id'        => self::durumId($db, 'GONDERILDI'),
                 'Mesajlar_MesajTarihi'          => $now,
                 'OlusturanKullanici'            => $kullaniciId ?: 1,
                 'OlusturmaTarihi'               => $now,
                 'Durum'                         => 1,
-            ], $mid, $kullaniciId, $sablonId, false, null);
+            ], $mid, $kullaniciId, $sablonId, $otomatik, null);
             $db->execute("UPDATE MesajKonusmalari SET MesajKonusmalari_SonMesajTarihi = ?, MesajKonusmalari_SonMesajOzet = ?, GuncellemeTarihi = ?
                           WHERE MesajKonusmalari_id = ?", [$now, mb_substr(preg_replace('/\s+/u', ' ', $metin), 0, 200), $now, $konusmaId]);
         }
@@ -263,7 +265,7 @@ class MesajGonderim
                       WHERE MesajYorumlari_id = ?", [$now, $konusmaId, $kullaniciId ?: null, $kullaniciId ?: 1, $now, $yorumId]);
         if ($sablonId) self::sablonSay($db, $sablonId);
 
-        return self::sonuc(true, 'Özel mesaj gönderildi.');
+        return self::sonuc(true, 'Özel mesaj gönderildi.', $mesajId);
     }
 
     // ─── Yardımcılar ───────────────────────────────────────────────────────────
@@ -322,7 +324,7 @@ class MesajGonderim
         $db->execute("UPDATE MesajSablonlari SET MesajSablonlari_KullanimSayisi = MesajSablonlari_KullanimSayisi + 1 WHERE MesajSablonlari_id = ?", [$sablonId]);
     }
 
-    private static function durumId(Database $db, string $kod): ?int
+    public static function durumId(Database $db, string $kod): ?int
     {
         static $onbellek = [];
         if (!array_key_exists($kod, $onbellek)) {

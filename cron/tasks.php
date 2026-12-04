@@ -5420,8 +5420,37 @@ function gorevMetaIslemler(array $params, $db): array
         'saglik'     => gorevMetaLeadSaglik($params, $db),
         'donusum'    => gorevReklamDonusumBildir($params, $db),
         'mesaj_senkron' => gorevMetaMesajSenkron($params, $db),
-        default      => ['durum' => 2, 'sonuc' => "Geçersiz Meta işlemi: '{$islem}' (senkron | harcama | borc | kisitlama | eksik_lead | saglik | donusum | mesaj_senkron)", 'cikti' => ''],
+        'mesaj_otomasyon' => gorevMetaMesajOtomasyon($params, $db),
+        default      => ['durum' => 2, 'sonuc' => "Geçersiz Meta işlemi: '{$islem}' (senkron | harcama | borc | kisitlama | eksik_lead | saglik | donusum | mesaj_senkron | mesaj_otomasyon)", 'cikti' => ''],
     };
+}
+
+/**
+ * Mesaj Merkezi otomasyonları (MesajOtomasyon): otomatik ilk mesaj, memnuniyet, yorum özel yanıtı.
+ * Kuyruğu planlar, vakti gelenleri gönderir. Şablonlar Mesaj Merkezi → Şablonlar'dan yönetilir;
+ * şablonu pasife almak o otomasyonu durdurur.
+ * params: dry (1 = yalnız planlanacakları listele; kuyruk / gönderim yok)
+ */
+function gorevMetaMesajOtomasyon(array $params, $db): array
+{
+    ob_start();
+    set_time_limit(300);
+    $isDry = !empty($params['dry']);
+    $L = function (string $m) use ($isDry) { echo '[' . date('H:i:s') . '] ' . ($isDry ? '[DRY] ' : '') . $m . PHP_EOL; };
+
+    try {
+        require_once dirname(__DIR__) . '/admin/includes/MesajOtomasyon.php';
+        $o = MesajOtomasyon::calistir($db, $isDry, $L);
+        $p = $o['planlanan'];
+        $sonuc = sprintf('Planlanan: ilk mesaj %d, memnuniyet %d, yorum %d | Gönderilen: %d, atlanan: %d, hata: %d',
+                         $p['ILK_MESAJ'], $p['MEMNUNIYET'], $p['YORUM_OZEL'], $o['gonderilen'], $o['atlanan'], $o['hata'])
+               . ($o['detay'] ? ' | ' . implode(' ; ', $o['detay']) : '');
+        $L($sonuc);
+        return ['durum' => $o['detay'] ? 2 : 1, 'sonuc' => $sonuc, 'cikti' => ob_get_clean()];
+    } catch (Throwable $e) {
+        $L('HATA: ' . $e->getMessage());
+        return ['durum' => 2, 'sonuc' => $e->getMessage(), 'cikti' => ob_get_clean()];
+    }
 }
 
 /**

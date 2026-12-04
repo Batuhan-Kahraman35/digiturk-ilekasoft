@@ -174,7 +174,7 @@ function sablonlarSecim(Database $db, string $hesapIn): array
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     header('Content-Type: application/json; charset=utf-8');
     $action = (string)$_POST['action'];
-    $yaz    = ['gonder', 'guncelle', 'gizle','basvuruBagla', 'yorumYanitla', 'sablonListe', 'sablonGetir', 'sablonKaydet', 'sablonDurum', 'sablonSil', 'sablonlarSecim'];
+    $yaz    = ['gonder', 'guncelle', 'gizle','basvuruBagla', 'yorumYanitla', 'sablonListe', 'sablonGetir', 'sablonKaydet', 'sablonDurum', 'sablonSil', 'sablonlarSecim', 'otomatikListe', 'otomatikIptal', 'otomasyonGetir', 'otomasyonKaydet'];
     if (in_array($action, $yaz, true) && !$yazabilir) {
         echo json_encode(['success' => false, 'message' => 'Bu işlem için düzenleme yetkiniz yok.']);
         exit;
@@ -631,15 +631,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $rows = $db->fetchAll("
                     SELECT s.MesajSablonlari_id AS id, s.MesajSablonlari_Baslik AS baslik, s.MesajSablonlari_KisaKod AS kisa_kod,
                            s.MesajSablonlari_Metin AS metin, s.MesajSablonlari_AnahtarKelimeler AS anahtar,
-                           s.MesajSablonlari_GecikmeDakika AS gecikme, s.MesajSablonlari_WhatsAppYedek AS wp,
                            s.MesajSablonlari_Sira AS sira, s.MesajSablonlari_KullanimSayisi AS kullanim, CAST(s.Durum AS INT) AS durum,
                            t.tanim_MesajSablonTurleri_Adi AS tur_adi, t.tanim_MesajSablonTurleri_Kod AS tur_kod,
-                           CAST(t.tanim_MesajSablonTurleri_Otomatik AS INT) AS otomatik,
                            c.tanim_MesajKanallari_Adi AS kanal_adi, c.tanim_MesajKanallari_Simge AS simge, c.tanim_MesajKanallari_Renk AS renk,
                            h.MesajHesaplari_HesapAdi AS hesap_adi,
-                           (SELECT STRING_AGG(bd.BasvuruDurum_Mesaj, ', ') FROM MesajSablonBasvuruDurumlari x
-                              JOIN BasvuruDurum bd ON bd.BasvuruDurum_id = x.MesajSablonBasvuruDurumlari_BasvuruDurum_id
-                             WHERE x.MesajSablonBasvuruDurumlari_Sablon_id = s.MesajSablonlari_id AND x.Durum = 1) AS durumlar
+                           -- Otomasyon panelinde bu şablonu kullananlar
+                           (SELECT STRING_AGG(x.ad, ', ') FROM (
+                                SELECT ot.tanim_MesajSablonTurleri_Adi + CASE WHEN ot.tanim_MesajSablonTurleri_Sablon_id = s.MesajSablonlari_id THEN N'' ELSE N' (telefon eki)' END AS ad
+                                FROM tanim_MesajSablonTurleri ot
+                                WHERE ot.tanim_MesajSablonTurleri_Otomatik = 1 AND ot.Durum = 1
+                                  AND s.MesajSablonlari_id IN (ot.tanim_MesajSablonTurleri_Sablon_id, ot.tanim_MesajSablonTurleri_EkSablon_id)) x) AS otomasyon
                     FROM MesajSablonlari s
                     JOIN tanim_MesajSablonTurleri t ON t.tanim_MesajSablonTurleri_id = s.MesajSablonlari_Tur_id
                     LEFT JOIN tanim_MesajKanallari c ON c.tanim_MesajKanallari_id = s.MesajSablonlari_Kanal_id
@@ -655,14 +656,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $s  = $db->fetchOne("
                     SELECT MesajSablonlari_id AS id, MesajSablonlari_Tur_id AS tur_id, MesajSablonlari_Kanal_id AS kanal_id,
                            MesajSablonlari_Hesap_id AS hesap_id, MesajSablonlari_Baslik AS baslik, MesajSablonlari_KisaKod AS kisa_kod,
-                           MesajSablonlari_Metin AS metin, MesajSablonlari_AnahtarKelimeler AS anahtar, MesajSablonlari_GecikmeDakika AS gecikme,
-                           CAST(MesajSablonlari_WhatsAppYedek AS INT) AS wp, MesajSablonlari_Sira AS sira, CAST(Durum AS INT) AS durum
+                           MesajSablonlari_Metin AS metin, MesajSablonlari_AnahtarKelimeler AS anahtar,
+                           MesajSablonlari_Sira AS sira, CAST(Durum AS INT) AS durum
                     FROM MesajSablonlari WHERE MesajSablonlari_id = ?
                       AND (MesajSablonlari_Hesap_id IS NULL OR MesajSablonlari_Hesap_id IN ($hesapIn))", [$id]);
                 if (!$s) { echo json_encode(['success' => false, 'message' => 'Şablon bulunamadı.']); break; }
-                $s['durumlar'] = array_map('intval', array_column($db->fetchAll("
-                    SELECT MesajSablonBasvuruDurumlari_BasvuruDurum_id AS id FROM MesajSablonBasvuruDurumlari
-                    WHERE MesajSablonBasvuruDurumlari_Sablon_id = ? AND Durum = 1", [$id]), 'id'));
                 echo json_encode(['success' => true, 'data' => $s], JSON_UNESCAPED_UNICODE);
                 break;
             }
@@ -676,11 +674,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $metin  = trim(str_replace("\r\n", "\n", (string)($_POST['metin'] ?? '')));
                 $kisa   = mb_strtolower(ltrim(trim((string)($_POST['kisa_kod'] ?? '')), '/'), 'UTF-8');
                 $anahtar = trim((string)($_POST['anahtar'] ?? ''));
-                $gecikme = (int)($_POST['gecikme'] ?? 0);
-                $durumIdler = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['durumlar'] ?? [])))));
 
-                $tur = $db->fetchOne("SELECT tanim_MesajSablonTurleri_Kod AS kod, tanim_MesajSablonTurleri_Otomatik AS oto
-                                      FROM tanim_MesajSablonTurleri WHERE tanim_MesajSablonTurleri_id = ? AND Durum = 1", [$turId]);
+                // Şablon yalnız metindir; otomatik türler Otomasyonlar panelinden seçilir
+                $tur = $db->fetchOne("SELECT tanim_MesajSablonTurleri_Kod AS kod FROM tanim_MesajSablonTurleri
+                                      WHERE tanim_MesajSablonTurleri_id = ? AND tanim_MesajSablonTurleri_Otomatik = 0 AND Durum = 1", [$turId]);
                 $hata = null;
                 if (!$tur)                                   $hata = 'Şablon türü seçin.';
                 elseif ($baslik === '')                      $hata = 'Başlık zorunlu.';
@@ -689,9 +686,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 elseif (mb_strlen($metin) > MesajGonderim::METIN_SINIRI) $hata = 'Metin en fazla ' . MesajGonderim::METIN_SINIRI . ' karakter olabilir.';
                 elseif ($kisa !== '' && !preg_match('/^[\p{L}0-9_-]{2,30}$/u', $kisa)) $hata = 'Kısa kod 2-30 karakter; harf, rakam, - ve _ içerebilir.';
                 elseif (mb_strlen($anahtar) > 500)           $hata = 'Anahtar kelimeler en fazla 500 karakter olabilir.';
-                elseif ($gecikme < 0 || $gecikme > 10080)    $hata = 'Gecikme 0 ile 10080 dakika (7 gün) arasında olmalı.';
                 elseif ($hesapId > 0 && !in_array($hesapId, $hesapIdler, true)) $hata = 'Geçersiz hesap.';
-                elseif ($tur['kod'] === 'MEMNUNIYET' && !$durumIdler) $hata = 'Memnuniyet şablonu için en az bir başvuru durumu seçin.';
                 if (!$hata && $kisa !== '' && $db->fetchOne("SELECT 1 AS x FROM MesajSablonlari WHERE MesajSablonlari_KisaKod = ? AND MesajSablonlari_id <> ? AND Durum = 1", [$kisa, $id])) {
                     $hata = "'/$kisa' kısa kodu başka bir aktif şablonda kullanılıyor.";
                 }
@@ -713,8 +708,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     'MesajSablonlari_KisaKod'          => $kisa !== '' ? $kisa : null,
                     'MesajSablonlari_Metin'            => $metin,
                     'MesajSablonlari_AnahtarKelimeler' => ($yorumTuru && $anahtar !== '') ? $anahtar : null,
-                    'MesajSablonlari_GecikmeDakika'    => (int)$tur['oto'] ? $gecikme : 0,
-                    'MesajSablonlari_WhatsAppYedek'    => ($tur['kod'] === 'MEMNUNIYET' && ($_POST['wp'] ?? '') === '1') ? 1 : 0,
                     'MesajSablonlari_Sira'             => (int)($_POST['sira'] ?? 0),
                     'Durum'                            => ($_POST['durum'] ?? '1') === '1' ? 1 : 0,
                 ];
@@ -727,18 +720,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     $id = (int)$db->insert('MesajSablonlari', $alan + ['OlusturanKullanici' => $benId, 'OlusturmaTarihi' => $now]);
                 }
 
-                // Memnuniyet tetikleyici başvuru durumları (ara tablo) — diğer türlerde temizlenir
-                $db->execute("DELETE FROM MesajSablonBasvuruDurumlari WHERE MesajSablonBasvuruDurumlari_Sablon_id = ?", [$id]);
-                if ($tur['kod'] === 'MEMNUNIYET') {
+                echo json_encode(['success' => true, 'message' => 'Şablon kaydedildi.', 'id' => $id]);
+                break;
+            }
+
+            // ─── Otomasyonlar paneli: tanim_MesajSablonTurleri (Otomatik = 1) satırları ───
+            case 'otomasyonGetir': {
+                $rows = $db->fetchAll("
+                    SELECT tanim_MesajSablonTurleri_id AS id, tanim_MesajSablonTurleri_Kod AS kod, tanim_MesajSablonTurleri_Adi AS adi,
+                           tanim_MesajSablonTurleri_Aciklama AS aciklama,
+                           tanim_MesajSablonTurleri_Sablon_id AS sablon_id, tanim_MesajSablonTurleri_EkSablon_id AS ek_id,
+                           tanim_MesajSablonTurleri_GecikmeDakika AS gecikme, tanim_MesajSablonTurleri_AnahtarKelimeler AS anahtar,
+                           CONVERT(VARCHAR(16), GuncellemeTarihi, 120) AS guncelleme
+                    FROM tanim_MesajSablonTurleri WHERE tanim_MesajSablonTurleri_Otomatik = 1 AND Durum = 1
+                    ORDER BY tanim_MesajSablonTurleri_Sira");
+                foreach ($rows as &$r) {
+                    $r['durumlar'] = $r['sablon_id'] ? array_map('intval', array_column($db->fetchAll("
+                        SELECT MesajSablonBasvuruDurumlari_BasvuruDurum_id AS id FROM MesajSablonBasvuruDurumlari
+                        WHERE MesajSablonBasvuruDurumlari_Sablon_id = ? AND Durum = 1", [(int)$r['sablon_id']]), 'id')) : [];
+                }
+                unset($r);
+                echo json_encode(['success' => true, 'data' => $rows], JSON_UNESCAPED_UNICODE);
+                break;
+            }
+
+            case 'otomasyonKaydet': {
+                $turId   = (int)($_POST['tur_id'] ?? 0);
+                $sablonId = (int)($_POST['sablon_id'] ?? 0);
+                $ekId    = (int)($_POST['ek_id'] ?? 0);
+                $gecikme = (int)($_POST['gecikme'] ?? 0);
+                $anahtar = trim((string)($_POST['anahtar'] ?? ''));
+                $durumIdler = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['durumlar'] ?? [])))));
+
+                $tur = $db->fetchOne("SELECT tanim_MesajSablonTurleri_Kod AS kod, tanim_MesajSablonTurleri_Adi AS adi FROM tanim_MesajSablonTurleri
+                                      WHERE tanim_MesajSablonTurleri_id = ? AND tanim_MesajSablonTurleri_Otomatik = 1 AND Durum = 1", [$turId]);
+                $sablonVar = fn(int $sid) => (bool)$db->fetchOne("SELECT 1 AS x FROM MesajSablonlari WHERE MesajSablonlari_id = ? AND Durum = 1
+                                                                  AND (MesajSablonlari_Hesap_id IS NULL OR MesajSablonlari_Hesap_id IN ($hesapIn))", [$sid]);
+                $hata = null;
+                if (!$tur)                                         $hata = 'Otomasyon bulunamadı.';
+                elseif ($sablonId > 0 && !$sablonVar($sablonId))   $hata = 'Seçilen şablon bulunamadı ya da pasif.';
+                elseif ($ekId > 0 && !$sablonVar($ekId))           $hata = 'Seçilen ek şablon bulunamadı ya da pasif.';
+                elseif ($ekId > 0 && $ekId === $sablonId)          $hata = 'Ek şablon, ana şablonla aynı olamaz.';
+                elseif ($gecikme < 0 || $gecikme > 10080)          $hata = 'Gecikme 0 ile 10080 dakika (7 gün) arasında olmalı.';
+                elseif (mb_strlen($anahtar) > 500)                 $hata = 'Anahtar kelimeler en fazla 500 karakter olabilir.';
+                elseif ($sablonId > 0 && $tur['kod'] === 'MEMNUNIYET' && !$durumIdler) $hata = 'Memnuniyet için en az bir başvuru durumu seçin.';
+                if (!$hata && $sablonId > 0 && $ekId > 0) {
+                    $uz = $db->fetchOne("SELECT SUM(LEN(MesajSablonlari_Metin)) AS c FROM MesajSablonlari WHERE MesajSablonlari_id IN (?, ?)", [$sablonId, $ekId]);
+                    if ((int)$uz['c'] + 2 > MesajGonderim::METIN_SINIRI) $hata = 'Şablon ve ek şablon birlikte ' . MesajGonderim::METIN_SINIRI . ' karakteri geçiyor.';
+                }
+                if ($hata) { echo json_encode(['success' => false, 'message' => $hata]); break; }
+
+                $now = date('Y-m-d H:i:s');
+                // GuncellemeTarihi = otomasyonun açılış anı (öncesine geriye dönük gönderim yapılmaz)
+                $db->update('tanim_MesajSablonTurleri', [
+                    'tanim_MesajSablonTurleri_Sablon_id'        => $sablonId ?: null,
+                    'tanim_MesajSablonTurleri_EkSablon_id'      => ($tur['kod'] === 'ILK_MESAJ' && $sablonId && $ekId) ? $ekId : null,
+                    'tanim_MesajSablonTurleri_GecikmeDakika'    => $sablonId ? $gecikme : 0,
+                    'tanim_MesajSablonTurleri_AnahtarKelimeler' => ($tur['kod'] === 'YORUM_OZEL' && $anahtar !== '') ? $anahtar : null,
+                    'GuncelleyenKullanici'                      => $benId,
+                    'GuncellemeTarihi'                          => $now,
+                ], ['tanim_MesajSablonTurleri_id' => $turId]);
+
+                // Memnuniyet tetikleyen durumlar seçilen şablona bağlı tutulur
+                if ($tur['kod'] === 'MEMNUNIYET' && $sablonId) {
+                    $db->execute("DELETE FROM MesajSablonBasvuruDurumlari WHERE MesajSablonBasvuruDurumlari_Sablon_id = ?", [$sablonId]);
                     foreach ($durumIdler as $d) {
                         if (!$db->fetchOne("SELECT 1 AS x FROM BasvuruDurum WHERE BasvuruDurum_id = ?", [$d])) continue;
                         $db->insert('MesajSablonBasvuruDurumlari', [
-                            'MesajSablonBasvuruDurumlari_Sablon_id' => $id, 'MesajSablonBasvuruDurumlari_BasvuruDurum_id' => $d,
+                            'MesajSablonBasvuruDurumlari_Sablon_id' => $sablonId, 'MesajSablonBasvuruDurumlari_BasvuruDurum_id' => $d,
                             'OlusturanKullanici' => $benId, 'OlusturmaTarihi' => $now, 'Durum' => 1,
                         ]);
                     }
                 }
-                echo json_encode(['success' => true, 'message' => 'Şablon kaydedildi.', 'id' => $id]);
+                echo json_encode(['success' => true, 'message' => $tur['adi'] . ($sablonId ? ' kaydedildi.' : ' kapatıldı.')], JSON_UNESCAPED_UNICODE);
                 break;
             }
 
@@ -748,6 +802,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 $s  = $db->fetchOne("SELECT MesajSablonlari_KisaKod AS kisa FROM MesajSablonlari WHERE MesajSablonlari_id = ?
                                      AND (MesajSablonlari_Hesap_id IS NULL OR MesajSablonlari_Hesap_id IN ($hesapIn))", [$id]);
                 if (!$s) { echo json_encode(['success' => false, 'message' => 'Şablon bulunamadı.']); break; }
+                $oto = $db->fetchOne("SELECT STRING_AGG(tanim_MesajSablonTurleri_Adi, ', ') AS adlar FROM tanim_MesajSablonTurleri
+                                      WHERE ? IN (tanim_MesajSablonTurleri_Sablon_id, tanim_MesajSablonTurleri_EkSablon_id)", [$id]);
+                if (!$d && !empty($oto['adlar'])) {
+                    echo json_encode(['success' => false, 'message' => "Şablon otomasyonda kullanılıyor ({$oto['adlar']}); önce Otomasyonlar panelinden değiştirin."], JSON_UNESCAPED_UNICODE); break;
+                }
                 if ($d && $s['kisa'] && $db->fetchOne("SELECT 1 AS x FROM MesajSablonlari WHERE MesajSablonlari_KisaKod = ? AND MesajSablonlari_id <> ? AND Durum = 1", [$s['kisa'], $id])) {
                     echo json_encode(['success' => false, 'message' => "'/{$s['kisa']}' kısa kodu başka bir aktif şablonda kullanılıyor."]); break;
                 }
@@ -756,10 +815,92 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 break;
             }
 
+            // ─── Otomatik gönderim kuyruğu (MesajOtomasyon) ───
+            case 'otomatikListe': {
+                $kapsam = "COALESCE(k.MesajKonusmalari_Hesap_id, y.MesajYorumlari_Hesap_id) IN ($hesapIn)";
+                $kaynak = "FROM MesajOtomatikGonderimler o
+                           JOIN MesajSablonlari s ON s.MesajSablonlari_id = o.MesajOtomatikGonderimler_Sablon_id
+                           LEFT JOIN MesajKonusmalari k ON k.MesajKonusmalari_id = o.MesajOtomatikGonderimler_Konusma_id
+                           LEFT JOIN MesajYorumlari y ON y.MesajYorumlari_id = o.MesajOtomatikGonderimler_Yorum_id";
+                $w = ["o.Durum = 1", $kapsam]; $p = [];
+                $tw = $w;
+                $d = (int)($_POST['f_otodurum'] ?? 0);
+                if ($d > 0) { $w[] = "o.MesajOtomatikGonderimler_MesajDurum_id = ?"; $p[] = $d; }
+                $hid = (int)($_POST['f_hesap'] ?? 0);
+                if ($hid > 0) { $w[] = "COALESCE(k.MesajKonusmalari_Hesap_id, y.MesajYorumlari_Hesap_id) = ?"; $p[] = $hid; }
+                $start  = max(0, (int)($_POST['start'] ?? 0));
+                $length = (int)($_POST['length'] ?? 25);
+                $length = ($length < 1 || $length > 100) ? 25 : $length;
+
+                $toplam = (int)($db->fetchOne("SELECT COUNT(*) AS c $kaynak WHERE " . implode(' AND ', $tw))['c'] ?? 0);
+                $filtre = (int)($db->fetchOne("SELECT COUNT(*) AS c $kaynak WHERE " . implode(' AND ', $w), $p)['c'] ?? 0);
+
+                $rows = $db->fetchAll("
+                    WITH Sayfa AS (
+                        SELECT o.MesajOtomatikGonderimler_id AS id
+                        $kaynak
+                        WHERE " . implode(' AND ', $w) . "
+                        ORDER BY o.MesajOtomatikGonderimler_id DESC
+                        OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+                    )
+                    SELECT o.MesajOtomatikGonderimler_id AS id,
+                           CONVERT(VARCHAR(19), o.MesajOtomatikGonderimler_PlanlananTarih, 120) AS plan,
+                           CONVERT(VARCHAR(19), o.MesajOtomatikGonderimler_GonderimTarihi, 120) AS gonderim,
+                           o.MesajOtomatikGonderimler_Hata AS hata, o.MesajOtomatikGonderimler_Deneme AS deneme,
+                           o.MesajOtomatikGonderimler_Konusma_id AS konusma_id, o.MesajOtomatikGonderimler_Yorum_id AS yorum_id,
+                           s.MesajSablonlari_Baslik AS sablon, t.tanim_MesajSablonTurleri_Adi AS tur_adi, -- otomasyon türü (kuyruk satırından)
+                           md.tanim_MesajDurumlari_Kod AS durum_kod, md.tanim_MesajDurumlari_Adi AS durum_adi, md.tanim_MesajDurumlari_Renk AS durum_renk,
+                           COALESCE(NULLIF(k.MesajKonusmalari_KarsiTarafAdi, ''), " . BASVURU_ADI_SQL . ",
+                                    NULLIF(k.MesajKonusmalari_KarsiTarafKullaniciAdi, ''), y.MesajYorumlari_KarsiTarafAdi) AS kisi,
+                           LEFT(y.MesajYorumlari_Metin, 200) AS yorum,
+                           c.tanim_MesajKanallari_Simge AS simge, c.tanim_MesajKanallari_Renk AS renk, h.MesajHesaplari_HesapAdi AS hesap_adi
+                    FROM Sayfa sy
+                    JOIN MesajOtomatikGonderimler o ON o.MesajOtomatikGonderimler_id = sy.id
+                    JOIN MesajSablonlari s ON s.MesajSablonlari_id = o.MesajOtomatikGonderimler_Sablon_id
+                    JOIN tanim_MesajSablonTurleri t ON t.tanim_MesajSablonTurleri_Kod = CASE WHEN o.MesajOtomatikGonderimler_Yorum_id IS NOT NULL THEN 'YORUM_OZEL'
+                                                     WHEN o.MesajOtomatikGonderimler_Basvurular_id IS NOT NULL THEN 'MEMNUNIYET' ELSE 'ILK_MESAJ' END
+                    JOIN tanim_MesajDurumlari md ON md.tanim_MesajDurumlari_id = o.MesajOtomatikGonderimler_MesajDurum_id
+                    LEFT JOIN MesajKonusmalari k ON k.MesajKonusmalari_id = o.MesajOtomatikGonderimler_Konusma_id
+                    LEFT JOIN MesajYorumlari y ON y.MesajYorumlari_id = o.MesajOtomatikGonderimler_Yorum_id
+                    LEFT JOIN Basvurular b ON b.Basvurular_id = COALESCE(o.MesajOtomatikGonderimler_Basvurular_id, k.MesajKonusmalari_Basvurular_id)
+                    JOIN MesajHesaplari h ON h.MesajHesaplari_id = COALESCE(k.MesajKonusmalari_Hesap_id, y.MesajYorumlari_Hesap_id)
+                    JOIN tanim_MesajKanallari c ON c.tanim_MesajKanallari_id = h.MesajHesaplari_Kanal_id
+                    ORDER BY o.MesajOtomatikGonderimler_id DESC",
+                    array_merge($p, [$start, $length]));
+
+                echo json_encode(['draw' => (int)($_POST['draw'] ?? 0), 'recordsTotal' => $toplam,
+                                  'recordsFiltered' => $filtre, 'data' => $rows], JSON_UNESCAPED_UNICODE);
+                break;
+            }
+
+            case 'otomatikIptal': {
+                $id = (int)($_POST['id'] ?? 0);
+                $bekliyor = MesajGonderim::durumId($db, 'BEKLIYOR');
+                $o = $db->fetchOne("
+                    SELECT o.MesajOtomatikGonderimler_id AS id FROM MesajOtomatikGonderimler o
+                    LEFT JOIN MesajKonusmalari k ON k.MesajKonusmalari_id = o.MesajOtomatikGonderimler_Konusma_id
+                    LEFT JOIN MesajYorumlari y ON y.MesajYorumlari_id = o.MesajOtomatikGonderimler_Yorum_id
+                    WHERE o.MesajOtomatikGonderimler_id = ? AND o.MesajOtomatikGonderimler_MesajDurum_id = ?
+                      AND COALESCE(k.MesajKonusmalari_Hesap_id, y.MesajYorumlari_Hesap_id) IN ($hesapIn)", [$id, $bekliyor]);
+                if (!$o) { echo json_encode(['success' => false, 'message' => 'Bekleyen gönderim bulunamadı (gönderilmiş olabilir).']); break; }
+                $db->execute("
+                    UPDATE MesajOtomatikGonderimler SET MesajOtomatikGonderimler_MesajDurum_id = ?, MesajOtomatikGonderimler_Hata = ?,
+                           GuncelleyenKullanici = ?, GuncellemeTarihi = ?
+                    WHERE MesajOtomatikGonderimler_id = ? AND MesajOtomatikGonderimler_MesajDurum_id = ?",
+                    [MesajGonderim::durumId($db, 'ATLANDI'), 'Elle iptal edildi.', $benId, date('Y-m-d H:i:s'), $id, $bekliyor]);
+                echo json_encode(['success' => true, 'message' => 'Gönderim iptal edildi.']);
+                break;
+            }
+
             case 'sablonSil': {
                 $id = (int)($_POST['id'] ?? 0);
                 if (!$db->fetchOne("SELECT 1 AS x FROM MesajSablonlari WHERE MesajSablonlari_id = ? AND (MesajSablonlari_Hesap_id IS NULL OR MesajSablonlari_Hesap_id IN ($hesapIn))", [$id])) {
                     echo json_encode(['success' => false, 'message' => 'Şablon bulunamadı.']); break;
+                }
+                $oto = $db->fetchOne("SELECT STRING_AGG(tanim_MesajSablonTurleri_Adi, ', ') AS adlar FROM tanim_MesajSablonTurleri
+                                      WHERE ? IN (tanim_MesajSablonTurleri_Sablon_id, tanim_MesajSablonTurleri_EkSablon_id)", [$id]);
+                if (!empty($oto['adlar'])) {
+                    echo json_encode(['success' => false, 'message' => "Şablon otomasyonda kullanılıyor ({$oto['adlar']}); önce Otomasyonlar panelinden değiştirin."], JSON_UNESCAPED_UNICODE); break;
                 }
                 // Gönderilmiş mesajlarda iz var → silinmez, pasife alınır (geçmiş kayıtlar şablonunu göstermeye devam eder)
                 $iz = $db->fetchOne("
@@ -803,6 +944,13 @@ $sablonTurleri = $db->fetchAll("
     SELECT tanim_MesajSablonTurleri_id AS id, tanim_MesajSablonTurleri_Adi AS adi, tanim_MesajSablonTurleri_Kod AS kod,
            CAST(tanim_MesajSablonTurleri_Otomatik AS INT) AS otomatik, tanim_MesajSablonTurleri_Aciklama AS aciklama
     FROM tanim_MesajSablonTurleri WHERE Durum = 1 ORDER BY tanim_MesajSablonTurleri_Sira");
+$otomasyonlar = $db->fetchAll("
+    SELECT tanim_MesajSablonTurleri_id AS id, tanim_MesajSablonTurleri_Kod AS kod, tanim_MesajSablonTurleri_Adi AS adi,
+           tanim_MesajSablonTurleri_Aciklama AS aciklama
+    FROM tanim_MesajSablonTurleri WHERE tanim_MesajSablonTurleri_Otomatik = 1 AND Durum = 1 ORDER BY tanim_MesajSablonTurleri_Sira");
+$otoDurumlari = $db->fetchAll("
+    SELECT tanim_MesajDurumlari_id AS id, tanim_MesajDurumlari_Adi AS adi FROM tanim_MesajDurumlari
+    WHERE Durum = 1 AND tanim_MesajDurumlari_Kod IN ('BEKLIYOR', 'GONDERILDI', 'HATA', 'ATLANDI') ORDER BY tanim_MesajDurumlari_Sira");
 $kanallar = $db->fetchAll("
     SELECT tanim_MesajKanallari_id AS id, tanim_MesajKanallari_Adi AS adi
     FROM tanim_MesajKanallari WHERE Durum = 1 ORDER BY tanim_MesajKanallari_Sira");
@@ -827,10 +975,19 @@ $kisitlar[] = ['bi-send', 'Gönderim pilot aşamada', 'Yalnız metin gönderileb
 $kisitlar[] = ['bi-clock-history', 'Meta mesajlaşma kuralları', MesajGonderim::temsilciEtiketiOnayli($db)
     ? 'Son müşteri mesajından 24 saat sonra yanıt yalnız 7 güne kadar "Temsilci" etiketiyle gider, sonrası gönderilemez. Yoruma özel mesaj 7 gün içinde ve bir kez gönderilebilir.'
     : 'Son müşteri mesajından 24 saat sonra mesaj gönderilemez: "Temsilci yanıtı" (Human Agent) izni Meta onayı bekliyor. Kişi yeniden yazınca 24 saatlik pencere açılır. Yoruma özel mesaj 7 gün içinde ve bir kez gönderilebilir.'];
-$otoSablon = (int)($db->fetchOne("SELECT COUNT(*) AS c FROM MesajSablonlari s JOIN tanim_MesajSablonTurleri t ON t.tanim_MesajSablonTurleri_id = s.MesajSablonlari_Tur_id
-                                  WHERE s.Durum = 1 AND t.tanim_MesajSablonTurleri_Otomatik = 1")['c'] ?? 0);
-$kisitlar[] = ['bi-robot', 'Otomatik gönderim henüz devrede değil', 'İlk mesaj yanıtı, satış sonrası memnuniyet mesajı ve yorumlara anahtar kelimeyle özel yanıt sonraki aşamada'
-    . ($otoSablon ? "; kayıtlı $otoSablon otomatik şablon şimdilik kullanılmıyor." : '.')];
+$otoSablon = (int)($db->fetchOne("SELECT COUNT(*) AS c FROM tanim_MesajSablonTurleri t JOIN MesajSablonlari s ON s.MesajSablonlari_id = t.tanim_MesajSablonTurleri_Sablon_id
+                                  WHERE s.Durum = 1 AND t.Durum = 1 AND t.tanim_MesajSablonTurleri_Otomatik = 1")['c'] ?? 0);
+$otoCron = $db->fetchOne("SELECT TOP 1 CONVERT(VARCHAR(16), CronZamanlamalar_SonCalisma, 120) AS son, CAST(Durum AS INT) AS aktif
+                          FROM CronZamanlamalar WHERE CronZamanlamalar_SabitParametreler LIKE '%\"islem\":\"mesaj_otomasyon\"%'
+                          ORDER BY Durum DESC, CronZamanlamalar_SonCalisma DESC");
+if (!$otoCron || !(int)$otoCron['aktif']) {
+    $kisitlar[] = ['bi-robot text-danger', 'Otomatik gönderim kapalı', 'mesaj_otomasyon zamanlayıcısı aktif değil (Cron Yönetimi); '
+        . ($otoSablon ? "$otoSablon otomasyonda şablon seçili ama gönderilmiyor." : 'Otomasyonlar panelinde şablon da seçilmemiş.')];
+} else {
+    $kisitlar[] = ['bi-robot', 'Otomatik gönderim', ($otoSablon ? "$otoSablon otomasyon açık" : 'Açık otomasyon yok (Şablonlar → Otomasyonlar)')
+        . '; 2 dakikada bir planlanır ve gönderilir' . ($otoCron['son'] ? ' (son çalışma ' . date('d.m.Y H:i', strtotime($otoCron['son'])) . ')' : '')
+        . '. Memnuniyet mesajı 24 saat penceresi kapalıysa gönderilmez.'];
+}
 $kisitlar[] = ['bi-link-45deg', 'Facebook yorum – kişi eşleşmesi', 'Facebook yorum yapanın kimliği mesaj kimliğinden farklı; yorum, sohbette yalnız özel mesajla yanıtlandıysa görünür (Instagram\'da otomatik).'];
 $kisitlar[] = ['bi-megaphone', 'Instagram reklam yorumları', 'Facebook reklam yorumlarının geldiği doğrulandı; Instagram reklam gönderilerine gelen yorumlar henüz doğrulanmadı.'];
 $kisitlar[] = ['bi-person-badge', 'Bağlı hesaplar', $hesaplar ? implode(', ', array_map(fn($h) => $h['kanal'] . ': ' . ($h['adi'] ?: $h['kadi']), $hesaplar)) . '. Diğer sayfa / hesaplar henüz bağlı değil.' : 'Görebildiğiniz bağlı hesap yok.'];
@@ -1033,7 +1190,14 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                                     <label class="form-label">Şablon Türü</label>
                                     <select class="form-select" id="f_tur">
                                         <option value="">Tümü</option>
-                                        <?php foreach ($sablonTurleri as $t): ?><option value="<?= (int)$t['id'] ?>"><?= htmlspecialchars($t['adi']) ?></option><?php endforeach; ?>
+                                        <?php foreach (array_filter($sablonTurleri, fn($t) => !(int)$t['otomatik']) as $t): ?><option value="<?= (int)$t['id'] ?>"><?= htmlspecialchars($t['adi']) ?></option><?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <div class="col-md-3 f-sablon d-none">
+                                    <label class="form-label">Otomatik Gönderim Durumu</label>
+                                    <select class="form-select" id="f_otodurum">
+                                        <option value="">Tümü</option>
+                                        <?php foreach ($otoDurumlari as $d): ?><option value="<?= (int)$d['id'] ?>"><?= htmlspecialchars($d['adi']) ?></option><?php endforeach; ?>
                                     </select>
                                 </div>
                                 <div class="col-md-3 f-mesaj d-flex align-items-end">
@@ -1157,6 +1321,47 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                     <?php if ($yazabilir): ?>
                     <!-- ═══ ŞABLONLAR ═══ -->
                     <div class="tab-pane fade" id="tabSablon">
+                        <div class="card mb-3" id="otomasyonPanel">
+                            <div class="card-header d-flex align-items-center">
+                                <h3 class="card-title mb-0"><i class="bi bi-lightning-charge me-1"></i>Otomasyonlar</h3>
+                                <span class="small text-muted ms-auto">Şablon seçilmezse otomasyon kapalıdır. Kaydedildiği andan sonraki olaylara çalışır; kapsam seçilen şablonun hesabıdır.</span>
+                            </div>
+                            <div class="card-body p-0">
+                                <table class="table table-sm align-middle mb-0">
+                                    <thead class="table-light">
+                                        <tr><th style="width:22%">Otomasyon</th><th style="width:28%">Gönderilecek Şablon</th><th>Ayar</th><th style="width:110px">Gecikme (dk)</th><th style="width:90px"></th></tr>
+                                    </thead>
+                                    <tbody>
+                                    <?php foreach ($otomasyonlar as $o): $oid = (int)$o['id']; ?>
+                                        <tr data-id="<?= $oid ?>" data-kod="<?= htmlspecialchars($o['kod']) ?>">
+                                            <td><b><?= htmlspecialchars($o['adi']) ?></b><div class="small text-muted"><?= htmlspecialchars($o['aciklama'] ?? '') ?></div>
+                                                <div class="small oto-durum"></div></td>
+                                            <td><select class="form-select form-select-sm oto-sablon" id="oto_sablon_<?= $oid ?>"></select></td>
+                                            <td>
+                                                <?php if ($o['kod'] === 'ILK_MESAJ'): ?>
+                                                    <label class="form-label small mb-1" for="oto_ek_<?= $oid ?>">Telefon yoksa sona eklenecek şablon</label>
+                                                    <select class="form-select form-select-sm oto-sablon oto-ek" id="oto_ek_<?= $oid ?>"></select>
+                                                    <div class="form-text">Konuşmada telefon yakalanmamış ve başvuru bağlı değilse eklenir.</div>
+                                                <?php elseif ($o['kod'] === 'MEMNUNIYET'): ?>
+                                                    <label class="form-label small mb-1" for="oto_durumlar_<?= $oid ?>">Tetikleyen başvuru durumları</label>
+                                                    <select class="form-select form-select-sm oto-durumlar" id="oto_durumlar_<?= $oid ?>" multiple>
+                                                        <?php foreach ($basvuruDurumlari as $b): ?><option value="<?= (int)$b['id'] ?>"><?= htmlspecialchars($b['adi']) ?></option><?php endforeach; ?>
+                                                    </select>
+                                                    <div class="form-text">24 saat penceresi kapalıysa gönderilmez.</div>
+                                                <?php elseif ($o['kod'] === 'YORUM_OZEL'): ?>
+                                                    <label class="form-label small mb-1" for="oto_anahtar_<?= $oid ?>">Anahtar kelimeler (virgülle)</label>
+                                                    <input type="text" class="form-control form-control-sm oto-anahtar" id="oto_anahtar_<?= $oid ?>" maxlength="500" placeholder="fiyat, kaç tl, ücret">
+                                                    <div class="form-text">Boş = tüm yorumlar. Yorum başına bir kez, 7 gün içinde.</div>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td><input type="number" class="form-control form-control-sm oto-gecikme" min="0" max="10080" value="0"></td>
+                                            <td class="text-end"><?php if ($yazabilir): ?><button type="button" class="btn btn-sm btn-primary oto-kaydet" data-id="<?= $oid ?>"><i class="bi bi-check-lg"></i> Kaydet</button><?php endif; ?></td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
                         <div class="card">
                             <div class="card-header d-flex align-items-center">
                                 <h3 class="card-title mb-0"><i class="bi bi-file-text me-1"></i>Mesaj Şablonları</h3>
@@ -1166,6 +1371,19 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                                 <table class="table table-striped table-hover w-100" id="sablonTable">
                                     <thead>
                                         <tr><th>Başlık</th><th>Tür</th><th>Kapsam</th><th>Metin</th><th class="text-center">Kullanım</th><th class="text-center">Aktif</th><th class="text-center">İşlem</th></tr>
+                                    </thead>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="card mt-3">
+                            <div class="card-header d-flex align-items-center">
+                                <h3 class="card-title mb-0"><i class="bi bi-lightning-charge me-1"></i>Otomatik Gönderimler</h3>
+                                <span class="small text-muted ms-auto">Cron her 2 dakikada planlar ve gönderir. Şablonu pasife almak otomasyonu durdurur.</span>
+                            </div>
+                            <div class="card-body">
+                                <table class="table table-striped table-hover w-100" id="otomatikTable">
+                                    <thead>
+                                        <tr><th>Planlanan</th><th>Şablon</th><th>Kişi</th><th>Hesap</th><th>Durum</th><th>Açıklama</th><th class="text-center">İşlem</th></tr>
                                     </thead>
                                 </table>
                             </div>
@@ -1243,7 +1461,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                         <div class="col-md-6">
                             <label class="form-label">Tür <span class="text-danger">*</span></label>
                             <select class="form-select" name="tur_id" id="sb_tur" required>
-                                <?php foreach ($sablonTurleri as $t): ?>
+                                <?php foreach (array_filter($sablonTurleri, fn($t) => !(int)$t['otomatik']) as $t): ?>
                                     <option value="<?= (int)$t['id'] ?>" data-kod="<?= htmlspecialchars($t['kod']) ?>" data-otomatik="<?= (int)$t['otomatik'] ?>" data-aciklama="<?= htmlspecialchars($t['aciklama'] ?? '') ?>"><?= htmlspecialchars($t['adi']) ?></option>
                                 <?php endforeach; ?>
                             </select>
@@ -1291,29 +1509,6 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                                 <span id="sb_sayac">0 / <?= MesajGonderim::METIN_SINIRI ?></span>
                             </div>
                         </div>
-                        <div class="col-12 sb-yorum d-none">
-                            <label class="form-label">Anahtar Kelimeler</label>
-                            <input type="text" class="form-control" name="anahtar" id="sb_anahtar" maxlength="500" placeholder="fiyat, kaç tl, ücret">
-                            <div class="form-text">Virgülle ayırın. Yorum bu kelimelerden birini içerirse şablon önerilir / otomatik gönderilir.</div>
-                        </div>
-                        <div class="col-md-4 sb-otomatik d-none">
-                            <label class="form-label">Gecikme (dakika)</label>
-                            <input type="number" class="form-control" name="gecikme" id="sb_gecikme" min="0" max="10080" value="0">
-                            <div class="form-text">0 = hemen gönderilir.</div>
-                        </div>
-                        <div class="col-md-8 sb-memnuniyet d-none">
-                            <label class="form-label">Tetikleyen Başvuru Durumları <span class="text-danger">*</span></label>
-                            <select class="form-select" name="durumlar[]" id="sb_durumlar" multiple>
-                                <?php foreach ($basvuruDurumlari as $b): ?><option value="<?= (int)$b['id'] ?>"><?= htmlspecialchars($b['adi']) ?></option><?php endforeach; ?>
-                            </select>
-                            <div class="form-text">Konuşmaya bağlı başvuru bu durumlardan birine geçince mesaj gider.</div>
-                        </div>
-                        <div class="col-md-6 sb-memnuniyet d-none">
-                            <div class="form-check form-switch">
-                                <input class="form-check-input" type="checkbox" role="switch" id="sb_wp" name="wp" value="1">
-                                <label class="form-check-label" for="sb_wp">24 saat penceresi kapalıysa WhatsApp'tan gönder</label>
-                            </div>
-                        </div>
                         <div class="col-md-3">
                             <label class="form-label">Sıra</label>
                             <input type="number" class="form-control" name="sira" id="sb_sira" value="0">
@@ -1323,11 +1518,6 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                                 <input class="form-check-input" type="checkbox" role="switch" id="sb_durum" name="durum" value="1" checked>
                                 <label class="form-check-label" for="sb_durum">Aktif</label>
                             </div>
-                        </div>
-                        <div class="col-12 sb-otomatik d-none">
-                            <div class="alert alert-info py-2 mb-0 small"><i class="bi bi-info-circle me-1"></i>
-                                Otomatik gönderim (ilk mesaj, memnuniyet, yorum özel yanıtı) bir sonraki aşamada devreye alınacak; şimdi kaydedilen şablonlar o zaman kullanılır.
-                                Hesap seçilmiş şablon, tüm hesaplar için olanın önüne geçer.</div>
                         </div>
                     </div>
                 </div>
@@ -1359,7 +1549,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                          story_reply: 'Hikaye yanıtı', story_mention: 'Hikayede bahsetme', postback: 'Buton', share: 'Paylaşım',
                          ig_reel: 'Reels', reel: 'Reels', fallback: 'Bağlantı', location: 'Konum' };
 
-    let konusmaTable, yorumTable, formTable, sablonTable = null, aktifId = 0, sonMesajId = 0, aktifBilgi = null, sekme = 'mesaj', guncelleniyor = false, aktifYorum = null;
+    let konusmaTable, yorumTable, formTable, sablonTable = null, otomatikTable = null, aktifId = 0, sonMesajId = 0, aktifBilgi = null, sekme = 'mesaj', guncelleniyor = false, aktifYorum = null;
 
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const linkle = s => esc(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
@@ -1655,16 +1845,59 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             SABLONLAR = {};
             r.data.forEach(s => { SABLONLAR[s.id] = s; });
             sohbetSablonlari();
+            otomasyonYukle();
         });
+    }
+
+    // ─── Otomasyonlar paneli ───
+    // Şablon seçenekleri SABLONLAR'dan; Select2 yeniden kurulum sırası: close+destroy → html → init
+    function otomasyonSecenekleri($s, secili) {
+        if ($s.hasClass('select2-hidden-accessible')) { $s.select2('close'); $s.select2('destroy'); }
+        const bos = $s.hasClass('oto-ek') ? '— Ekleme —' : '— Kapalı —';
+        const ops = Object.values(SABLONLAR).sort((a, b) => String(a.baslik).localeCompare(String(b.baslik), 'tr'))
+            .map(s => `<option value="${+s.id}" title="${esc(s.metin)}">${esc(s.baslik)}</option>`).join('');
+        $s.html(`<option value="">${bos}</option>` + ops).val(secili ? String(secili) : '');
+        $s.select2({ theme: 'bootstrap-5', width: '100%' });
+    }
+    function otomasyonYukle() {
+        if (!$('#otomasyonPanel').length) return;
+        post({ action: 'otomasyonGetir' }).done(r => {
+            if (!r.success) { showToast(r.message, 'error'); return; }
+            r.data.forEach(o => {
+                const $tr = $(`#otomasyonPanel tr[data-id="${+o.id}"]`);
+                otomasyonSecenekleri($tr.find('.oto-sablon').not('.oto-ek'), o.sablon_id);
+                if ($tr.find('.oto-ek').length) otomasyonSecenekleri($tr.find('.oto-ek'), o.ek_id);
+                $tr.find('.oto-durumlar').val((o.durumlar || []).map(String)).trigger('change');
+                $tr.find('.oto-anahtar').val(o.anahtar || '');
+                $tr.find('.oto-gecikme').val(+o.gecikme || 0);
+                $tr.find('.oto-durum').html(o.sablon_id
+                    ? `<span class="badge text-bg-success mt-1">Açık</span>${o.guncelleme ? ` <span class="text-muted">açılış: ${esc(zaman(o.guncelleme))}</span>` : ''}`
+                    : '<span class="badge text-bg-secondary mt-1">Kapalı</span>');
+            });
+        });
+    }
+    function otomasyonKaydet(id) {
+        const $tr = $(`#otomasyonPanel tr[data-id="${id}"]`);
+        const veri = {
+            action: 'otomasyonKaydet', tur_id: id,
+            sablon_id: $tr.find('.oto-sablon').not('.oto-ek').val() || 0,
+            ek_id: $tr.find('.oto-ek').val() || 0,
+            gecikme: $tr.find('.oto-gecikme').val() || 0,
+            anahtar: $tr.find('.oto-anahtar').val() || '',
+            durumlar: $tr.find('.oto-durumlar').val() || []
+        };
+        const $b = $tr.find('.oto-kaydet').prop('disabled', true);
+        post(veri).done(r => {
+            showToast(r.message, r.success ? 'success' : 'error');
+            if (!r.success) return;
+            otomasyonYukle();
+            sablonTable && sablonTable.ajax.reload(null, false);
+        }).always(() => $b.prop('disabled', false));
     }
 
     // Şablon modalı: türe göre alanlar
     function sablonTurAlanlari() {
         const $o = $('#sb_tur option:selected');
-        const kod = String($o.data('kod') || ''), oto = +$o.data('otomatik');
-        $('.sb-otomatik').toggleClass('d-none', !oto);
-        $('.sb-memnuniyet').toggleClass('d-none', kod !== 'MEMNUNIYET');
-        $('.sb-yorum').toggleClass('d-none', !kod.startsWith('YORUM_'));
         $('#sb_turAciklama').text($o.data('aciklama') || '');
     }
     function sablonHesapKanal() {
@@ -1681,20 +1914,17 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         $('#sb_tur').val(String(s.tur_id || $('#sb_tur option:first').val())).trigger('change.select2');
         $('#sb_hesap').val(String(s.hesap_id || 0)).trigger('change.select2');
         $('#sb_kanal').val(String(s.kanal_id || 0)).trigger('change.select2');
-        $('#sb_durumlar').val((s.durumlar || []).map(String)).trigger('change.select2');
         $('#sb_baslik').val(s.baslik || ''); $('#sb_kisa').val(s.kisa_kod || ''); $('#sb_metin').val(s.metin || '');
-        $('#sb_anahtar').val(s.anahtar || ''); $('#sb_gecikme').val(s.gecikme || 0); $('#sb_sira').val(s.sira || 0);
-        $('#sb_wp').prop('checked', !!+s.wp);
+        $('#sb_sira').val(s.sira || 0);
         $('#sb_durum').prop('checked', s.id ? !!+s.durum : true);
         sablonTurAlanlari(); sablonHesapKanal(); sablonSayac();
         bootstrap.Modal.getOrCreateInstance('#sablonModal').show();
     }
     function sablonKaydet() {
-        const veri = $('#sablonForm').serializeArray().filter(x => x.name !== 'durum' && x.name !== 'wp');
+        const veri = $('#sablonForm').serializeArray().filter(x => x.name !== 'durum');
         veri.push({ name: 'action', value: 'sablonKaydet' },
                   { name: 'kanal_id', value: $('#sb_kanal').val() || '0' },   // hesap seçiliyken disabled → serialize etmez
-                  { name: 'durum', value: $('#sb_durum').is(':checked') ? '1' : '0' },
-                  { name: 'wp', value: $('#sb_wp').is(':checked') ? '1' : '0' });
+                  { name: 'durum', value: $('#sb_durum').is(':checked') ? '1' : '0' });
         const $b = $('#sablonKaydetBtn').prop('disabled', true);
         post($.param(veri)).done(r => {
             showToast(r.message, r.success ? 'success' : 'error');
@@ -1704,7 +1934,34 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             sablonlariTazele();
         }).always(() => $b.prop('disabled', false));
     }
+    function otomatikTabloKur() {
+        if (otomatikTable) { otomatikTable.ajax.reload(null, false); return; }
+        otomatikTable = $('#otomatikTable').DataTable({
+            language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
+            serverSide: true, processing: true, dom: 'lrtip', pageLength: 25, ordering: false, autoWidth: false,
+            ajax: {
+                url: '', type: 'POST',
+                data: d => Object.assign(d, { action: 'otomatikListe', f_otodurum: $('#f_otodurum').val(), f_tur: $('#f_tur').val(), f_hesap: $('#f_hesap').val() }),
+                error: () => showToast('Otomatik gönderimler yüklenemedi', 'error')
+            },
+            columns: [
+                { data: 'plan', render: (d, t, r) => `${esc(zaman(d))}${r.gonderim ? `<div class="small text-muted">Gönderim: ${esc(zaman(r.gonderim))}</div>` : ''}` },
+                { data: 'sablon', render: (d, t, r) => `<b>${esc(d)}</b><div class="small text-muted">${esc(r.tur_adi)}</div>` },
+                { data: 'kisi', render: (d, t, r) => `${esc(d || 'İsimsiz kişi')}${r.yorum ? `<div class="small text-muted" title="${esc(r.yorum)}"><i class="bi bi-chat-square-text"></i> ${esc(kisalt(r.yorum, 60))}</div>` : ''}` },
+                { data: 'hesap_adi', render: (d, t, r) => `<i class="${esc(r.simge)}" style="color:${esc(r.renk)}"></i> ${esc(d)}` },
+                { data: 'durum_adi', render: (d, t, r) => `<span class="badge text-bg-${esc(r.durum_renk || 'secondary')}">${esc(d)}</span>`
+                    + (+r.deneme > 1 ? `<div class="small text-muted">${+r.deneme}. deneme</div>` : '') },
+                { data: 'hata', render: d => d ? `<span class="small" title="${esc(d)}">${esc(kisalt(d, 90))}</span>` : '' },
+                { data: null, className: 'text-center text-nowrap', render: (d, t, r) =>
+                    (r.konusma_id ? `<button class="btn btn-sm btn-outline-primary oto-konusma" data-id="${+r.konusma_id}" title="Konuşmayı aç"><i class="bi bi-chat-dots"></i></button> ` : '')
+                    + (r.durum_kod === 'BEKLIYOR' ? `<button class="btn btn-sm btn-outline-danger oto-iptal" data-id="${+r.id}" title="Gönderimi iptal et"><i class="bi bi-x-lg"></i></button>` : '') }
+            ]
+        });
+    }
+
     function sablonTabloKur() {
+        otomatikTabloKur();
+        otomasyonYukle();
         if (sablonTable) { sablonTable.ajax.reload(null, false); return; }
         sablonTable = $('#sablonTable').DataTable({
             language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
@@ -1719,11 +1976,8 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                 { data: 'baslik', render: (d, t, r) => t !== 'display' ? d
                     : `<b>${esc(d)}</b>${r.kisa_kod ? `<div class="small text-muted">/${esc(r.kisa_kod)}</div>` : ''}` },
                 { data: 'tur_adi', render: (d, t, r) => t !== 'display' ? d
-                    : `<span class="badge text-bg-${+r.otomatik ? 'info' : 'secondary'}">${+r.otomatik ? '<i class="bi bi-lightning-charge"></i> ' : ''}${esc(d)}</span>`
-                      + (r.durumlar ? `<div class="small text-muted mt-1">${esc(r.durumlar)}</div>` : '')
-                      + (+r.otomatik && +r.gecikme ? `<div class="small text-muted">${+r.gecikme} dk sonra</div>` : '')
-                      + (+r.wp ? '<div class="small text-success"><i class="bi bi-whatsapp"></i> WhatsApp yedek</div>' : '')
-                      + (r.anahtar ? `<div class="small text-muted text-truncate" style="max-width:180px" title="${esc(r.anahtar)}"><i class="bi bi-key"></i> ${esc(r.anahtar)}</div>` : '') },
+                    : `<span class="badge text-bg-secondary">${esc(d)}</span>`
+                      + (r.otomasyon ? `<div class="small text-info mt-1"><i class="bi bi-lightning-charge"></i> ${esc(r.otomasyon)}</div>` : '') },
                 { data: null, render: (d, t, r) => r.hesap_adi ? `<i class="${esc(r.simge)}" style="color:${esc(r.renk)}"></i> ${esc(r.hesap_adi)}`
                     : (r.kanal_adi ? `<i class="${esc(r.simge)}" style="color:${esc(r.renk)}"></i> Tüm ${esc(r.kanal_adi)} hesapları` : '<span class="text-muted">Tümü</span>') },
                 { data: 'metin', render: (d, t) => t !== 'display' ? d
@@ -1927,11 +2181,12 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
 
         // Şablonlar sekmesi
         if (YAZABILIR) {
-            ['#sb_tur', '#sb_kanal', '#sb_hesap', '#sb_durumlar'].forEach(sel => {
+            ['#sb_tur', '#sb_kanal', '#sb_hesap'].forEach(sel => {
                 const $s = $(sel);
                 if ($s.hasClass('select2-hidden-accessible')) $s.select2('destroy');
-                $s.select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#sablonModal'), placeholder: sel === '#sb_durumlar' ? 'Durum seçin' : undefined });
+                $s.select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#sablonModal') });
             });
+            $('#otomasyonPanel').on('click', '.oto-kaydet', function () { otomasyonKaydet(+$(this).data('id')); });
             $('#sb_tur').on('change', sablonTurAlanlari);
             $('#sb_hesap').on('change', sablonHesapKanal);
             $('#sb_metin').on('input', sablonSayac);
@@ -1972,6 +2227,18 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                 konusmaTable.ajax.reload(null, false);
             });
         });
+        $('#otomatikTable').on('click', '.oto-konusma', function () {
+            const id = +$(this).data('id');
+            bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-sekme="mesaj"]')).show();
+            konusmaAc(id);
+        });
+        $('#otomatikTable').on('click', '.oto-iptal', function () {
+            if (!confirm('Bu otomatik gönderim iptal edilsin mi?')) return;
+            post({ action: 'otomatikIptal', id: +$(this).data('id') }).done(r => {
+                showToast(r.message, r.success ? 'success' : 'error');
+                otomatikTable && otomatikTable.ajax.reload(null, false);
+            });
+        });
         $('#yorumTable').on('click', '.yorum-konusma', function () {
             const id = +$(this).data('id');
             bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-sekme="mesaj"]')).show();
@@ -1997,13 +2264,15 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
         $('#filterForm').on('submit', e => {
             e.preventDefault();
             aktifTablo() && aktifTablo().ajax.reload();
+            if (sekme === 'sablon' && otomatikTable) otomatikTable.ajax.reload();
             showToast('Filtre uygulandı', 'info');
         });
         $('#clearFilters').on('click', () => {
             $('#filterForm')[0].reset();
-            $('#f_hesap, #f_durum, #f_atanan, #f_basvuru, #f_tur, #f_yazisma').val('').trigger('change');
+            $('#f_hesap, #f_durum, #f_atanan, #f_basvuru, #f_tur, #f_yazisma, #f_otodurum').val('').trigger('change');
             $('#f_yanit').val('0').trigger('change');
             aktifTablo() && aktifTablo().ajax.reload();
+            if (sekme === 'sablon' && otomatikTable) otomatikTable.ajax.reload();
         });
 
         // Canlı yenileme: açık sohbet 10 sn, liste 20 sn, sayımlar 60 sn (sekme gizliyken durur)
