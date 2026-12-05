@@ -15,6 +15,7 @@
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/SantralTemsilciDurum.php';
+require_once __DIR__ . '/../includes/SantralDinlemeServisi.php';
 requireAuth();
 
 $user = Auth::user();
@@ -46,6 +47,10 @@ $onayci    = $servis->onayciDepartmanMi($departman);
 
 $benimBirim = $db->fetchOne("SELECT kullanici_birim_id FROM dbo.Kullanicilar WHERE kullanici_id = ?", [$kid]);
 $benimBirim = $benimBirim && $benimBirim['kullanici_birim_id'] !== null ? (int)$benimBirim['kullanici_birim_id'] : 0;
+
+// Canlı dinleme (SantralDinlemeYetkileri): yetkili kullanıcı Canlı Panel'de dinleyebileceği temsilcileri de görür
+$dinleme      = new SantralDinlemeServisi($db);
+$dinlemeYetki = $dinleme->yetki($departman);
 
 /** Görüş kapsamı: $kol = kullanıcı id kolonu */
 function kapsam(string $kol, array $permissions, int $kid, int $birim): array
@@ -108,14 +113,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 foreach ($servis->tanimlar() as $t) $tanimlar[$t['id']] = $t;
 
                 $birimFiltre = (int)($_POST['birim_id'] ?? 0);
-                $w = [$kpsSql, 'k.kullanici_durum = 1', 'd.Durum = 1'];
-                $p = $kpsPrm;
+                // Görüş kapsamı + dinleme kapsamı
+                $canliKapsam = function (string $kol, array $kps) use ($dinleme, $kid, $departman) {
+                    $dk = $dinleme->kapsamSql($kid, $departman, $kol);
+                    return $dk ? ['(' . $kps[0] . ' OR ' . $dk[0] . ')', array_merge($kps[1], $dk[1])] : $kps;
+                };
+                [$cks, $ckp] = $canliKapsam('k.kullanici_id', [$kpsSql, $kpsPrm]);
+                $w = [$cks, 'k.kullanici_durum = 1', 'd.Durum = 1'];
+                $p = $ckp;
                 if ($birimFiltre > 0) { $w[] = 'k.kullanici_birim_id = ?'; $p[] = $birimFiltre; }
 
                 $satirlar = $db->fetchAll("
                     SELECT k.kullanici_id AS kid,
                            LTRIM(RTRIM(ISNULL(k.kullanici_ad,'') + ' ' + ISNULL(k.kullanici_soyad,''))) AS ad,
-                           b.KullaniciBirim_Adi AS birim, d.SantralDahilileri_DahiliNo AS dahili,
+                           b.KullaniciBirim_Adi AS birim, k.kullanici_birim_id AS birim_id, d.SantralDahilileri_DahiliNo AS dahili,
                            g.SantralTemsilciDurumGecmisi_Durum_ID AS durum_id,
                            DATEDIFF(SECOND, g.SantralTemsilciDurumGecmisi_Baslangic, GETDATE()) AS sure_sn,
                            g.SantralTemsilciDurumGecmisi_Aciklama AS aciklama
@@ -129,7 +140,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ", $p);
 
                 // Bugün mola (çağrı almayan elle seçilen durumlar) ve çağrı süresi, temsilci başına
-                [$gks, $gkp] = kapsam('g.SantralTemsilciDurumGecmisi_Kullanici_id', $permissions, $kid, $benimBirim);
+                [$gks, $gkp] = $canliKapsam('g.SantralTemsilciDurumGecmisi_Kullanici_id',
+                    kapsam('g.SantralTemsilciDurumGecmisi_Kullanici_id', $permissions, $kid, $benimBirim));
                 $bugun = $db->fetchAll("
                     SELECT g.SantralTemsilciDurumGecmisi_Kullanici_id AS kid, g.SantralTemsilciDurumGecmisi_Durum_ID AS durum_id,
                            SUM(DATEDIFF(SECOND,
@@ -167,6 +179,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'cagri_dk' => intdiv($ozet[(int)$s['kid']]['cagri'] ?? 0, 60),
                         // Lider bu temsilcinin durumunu değiştirebilir mi (admin herkesi, onaycı departman kendi birimini)
                         'yonet' => $servis->yonetebilirMi($kid, $departman, (int)$s['kid']),
+                        // Canlı dinleme (SantralDinlemeServisi::dinleyebilirMi ile aynı kural, satır başına sorgusuz)
+                        'dinle' => $dinlemeYetki['modlar'] && (int)$s['kid'] !== $kid
+                                   && ($dinlemeYetki['tum'] || ($s['birim_id'] !== null && (int)$s['birim_id'] === $benimBirim)),
                     ];
                 }
                 echo json_encode([
@@ -181,6 +196,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'durum_degistir':
                 $r = $servis->liderDegistir($kid, $departman, (int)($_POST['temsilci'] ?? 0), (string)($_POST['kod'] ?? ''), $_POST['not'] ?? null);
                 echo json_encode(['success' => true, 'message' => 'Durum "' . ($r['durum']['ad'] ?? '') . '" yapıldı, temsilciye bildirim gitti.'], JSON_UNESCAPED_UNICODE);
+                exit;
+
+            // ── Canlı dinleme: kullanıcının panel telefonu aranır, açınca temsilcinin görüşmesi dinletilir
+            case 'dinle':
+                if (Auth::isImpersonating()) throw new RuntimeException('Başka kullanıcı olarak girişte kullanılamaz.');
+                $r = $dinleme->baslat($kid, $departman, (int)($_POST['temsilci'] ?? 0), (string)($_POST['mod'] ?? 'dinle'));
+                echo json_encode(['success' => true, 'message' => $r['mesaj']], JSON_UNESCAPED_UNICODE);
+                exit;
+
+            // ── Dinleme yetkileri (departman başına)
+            case 'dinleme_yetki_list':
+                if (!$permissions['can_edit']) throw new RuntimeException('Düzenleme yetkiniz yok.');
+                echo json_encode(['success' => true, 'data' => $dinleme->yetkiListesi()], JSON_UNESCAPED_UNICODE);
+                exit;
+
+            case 'dinleme_yetki_kaydet':
+                if (!$permissions['can_edit']) throw new RuntimeException('Düzenleme yetkiniz yok.');
+                $dinleme->yetkiKaydet((int)($_POST['departman_id'] ?? 0), !empty($_POST['dinle']), !empty($_POST['fisilda']),
+                    !empty($_POST['katil']), !empty($_POST['tum']), $kid);
+                echo json_encode(['success' => true, 'message' => 'Dinleme yetkisi kaydedildi.'], JSON_UNESCAPED_UNICODE);
                 exit;
 
             // ── Durum geçmişi (server-side, iki aşamalı)
@@ -548,6 +583,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <?php if ($permissions['can_edit'] || $permissions['can_add']): ?>
                     <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-tanim" type="button" id="tabTanimBtn"><i class="bi bi-sliders"></i> Durum Tanımları</button></li>
                     <?php endif; ?>
+                    <?php if ($permissions['can_edit']): ?>
+                    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-dinleme" type="button" id="tabDinlemeBtn"><i class="bi bi-headphones"></i> Dinleme Yetkileri</button></li>
+                    <?php endif; ?>
                 </ul>
 
                 <div class="tab-content bg-body p-3 border border-top-0 rounded-bottom">
@@ -708,6 +746,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                     <?php endif; ?>
 
+                    <?php if ($permissions['can_edit']): ?>
+                    <!-- ============ DİNLEME YETKİLERİ ============ -->
+                    <div class="tab-pane fade" id="tab-dinleme">
+                        <div class="alert alert-info py-2 mb-3 small">
+                            <ul class="mb-0">
+                                <li><strong>Dinle:</strong> görüşmeyi sessizce dinler; temsilci de müşteri de duymaz.</li>
+                                <li><strong>Fısılda:</strong> yalnız temsilciye konuşur; müşteri duymaz. <strong>Katıl:</strong> görüşmeye üçüncü kişi olarak katılır; herkes duyar.</li>
+                                <li><strong>Tüm birimler</strong> kapalıysa yalnız kendi birimindeki temsilcileri dinler. Dinleme yetkisi olan kullanıcı Canlı Panel'de bu temsilcileri görür.</li>
+                                <li>Üç mod da açıksa dinleme sırasında telefon penceresinden modlar arasında anında geçilir; kısmi yetkide mod değişimi dinlemeyi 2-3 sn'de yeniden başlatır.</li>
+                                <li>Admin her zaman tüm yetkilere sahiptir. Kullanıcının bu sayfayı açabilmesi için sayfa yetkisi de verilmiş olmalıdır.</li>
+                            </ul>
+                        </div>
+                        <div class="card">
+                            <div class="card-header"><h3 class="card-title">Departman bazında dinleme yetkileri <small class="text-muted">(değişiklik anında kaydedilir)</small></h3></div>
+                            <div class="card-body p-0">
+                                <table class="table table-bordered table-striped table-hover mb-0" id="dinlemeTable">
+                                    <thead><tr>
+                                        <th>Departman</th><th class="text-center">Dinle</th><th class="text-center">Fısılda</th>
+                                        <th class="text-center">Katıl</th><th class="text-center">Tüm birimler</th>
+                                    </tr></thead>
+                                    <tbody><tr><td colspan="5" class="text-center text-muted py-3">Yükleniyor…</td></tr></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endif; ?>
+
                 </div>
             </div>
         </div>
@@ -809,6 +874,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         iptal: ['İptal', 'secondary'], zamanasimi: ['Zaman aşımı', 'secondary']
     };
     const DT_DIL = { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' };
+    // Canlı dinleme: kullanıcının izinli modları (SantralDinlemeYetkileri)
+    const DINLEME_IKON = { dinle: 'bi-headphones', fisilda: 'bi-chat-left-dots', katil: 'bi-people' };
+    const DINLEME_AD = <?= json_encode(SantralDinlemeServisi::MOD_ADLARI, JSON_UNESCAPED_UNICODE) ?>;
+    const DINLEME_MODLAR = <?= json_encode($dinlemeYetki['modlar']) ?>;
 
     function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
     function sureMetni(sn) {
@@ -864,6 +933,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <span class="small text-muted">Bugün: <i class="bi bi-telephone"></i> ${x.cagri_dk} dk · <i class="bi bi-cup-hot"></i> ${x.mola_dk} dk</span>
                             ${x.yonet && x.kod !== 'cevrimdisi' && !['caliyor', 'cagrida', 'dispo'].includes(x.kod)
                                 ? `<button type="button" class="btn btn-sm btn-outline-secondary py-0 px-1" title="Durumu değiştir" onclick="durumDegistir(${x.kid})"><i class="bi bi-arrow-left-right"></i></button>` : ''}
+                            ${x.dinle && x.kod === 'cagrida'
+                                ? `<span class="btn-group btn-group-sm">${DINLEME_MODLAR.map(m => `<button type="button" class="btn btn-outline-primary py-0 px-1" title="${esc(DINLEME_AD[m])}" onclick="dinle(${x.kid}, '${m}')"><i class="bi ${DINLEME_IKON[m]}"></i></button>`).join('')}</span>` : ''}
                         </div>
                     </div>
                 </div></div>`;
@@ -909,6 +980,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 canliYukle();
             }, 'json');
         });
+    }
+
+    /** Canlı dinleme: panel telefonu aranır, açılınca temsilcinin görüşmesi dinletilir */
+    function dinle(temsilciKid, mod) {
+        $.post('', { action: 'dinle', temsilci: temsilciKid, mod: mod }, r => {
+            showToast(r.message, r.success ? 'success' : 'error');
+        }, 'json');
+    }
+
+    // ─── Dinleme yetkileri ───────────────────────────────────────────────────
+    function dinlemeYetkiYukle() {
+        $.post('', { action: 'dinleme_yetki_list' }, function (r) {
+            if (!r.success) { showToast(r.message, 'error'); return; }
+            const anahtar = (d, k) => `<td><div class="form-check form-switch d-flex justify-content-center">
+                <input class="form-check-input dinleme-yetki" type="checkbox" role="switch" id="dy_${k}_${d.departman_id}"
+                       data-departman="${d.departman_id}" data-alan="${k}" value="1" ${Number(d[k]) === 1 ? 'checked' : ''}>
+                <label class="form-check-label" for="dy_${k}_${d.departman_id}"></label></div></td>`;
+            $('#dinlemeTable tbody').html(r.data.map(d => `<tr data-departman="${d.departman_id}"><td>${esc(d.departman)}</td>
+                ${['dinle', 'fisilda', 'katil', 'tum'].map(k => anahtar(d, k)).join('')}</tr>`).join('')
+                || '<tr><td colspan="5" class="text-center text-muted py-3">Departman yok.</td></tr>');
+        }, 'json');
+    }
+    function dinlemeYetkiKaydet(departman, el) {
+        const $tr = $(`#dinlemeTable tr[data-departman="${departman}"]`);
+        const v = k => $tr.find(`[data-alan="${k}"]`).is(':checked');
+        // Fısılda / Katıl dinlemesiz olmaz; dinleme kapanınca diğerleri de kapanır
+        if (el.dataset.alan !== 'dinle' && el.dataset.alan !== 'tum' && el.checked) $tr.find('[data-alan="dinle"]').prop('checked', true);
+        if (el.dataset.alan === 'dinle' && !el.checked) $tr.find('[data-alan="fisilda"], [data-alan="katil"]').prop('checked', false);
+        const veri = { action: 'dinleme_yetki_kaydet', departman_id: departman };
+        ['dinle', 'fisilda', 'katil', 'tum'].forEach(k => { if (v(k)) veri[k] = '1'; });
+        $.post('', veri, r => {
+            showToast(r.message, r.success ? 'success' : 'error');
+            if (!r.success) dinlemeYetkiYukle();
+        }, 'json');
     }
 
     function karar(id, onay) {
@@ -1116,6 +1221,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $('#tabGecmisBtn').one('shown.bs.tab', function () { gecmisTablo(); ozetYukle(); });
         $('#tabTalepBtn').one('shown.bs.tab', talepTablo);
         $('#tabTanimBtn').one('shown.bs.tab', tanimYukle);
+        $('#tabDinlemeBtn').one('shown.bs.tab', dinlemeYetkiYukle);
+        $('#dinlemeTable').on('change', '.dinleme-yetki', function () { dinlemeYetkiKaydet(this.dataset.departman, this); });
         $('button[data-bs-toggle="tab"]').on('shown.bs.tab', function () { $.fn.dataTable.tables({ visible: true, api: true }).columns.adjust(); });
 
         $('#formGecmis').on('submit', function (e) { e.preventDefault(); gecmisFiltre = formVeri(this); gecmisTablo(); ozetYukle(); showToast('Filtre uygulandı', 'info'); });

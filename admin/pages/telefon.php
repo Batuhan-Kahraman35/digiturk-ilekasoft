@@ -120,6 +120,19 @@ $impersonate = Auth::isImpersonating();
         </div>
     </div>
 
+    <!-- Canlı dinleme: Canlı Panel'den başlatılan, santralin X-Dinleme başlığıyla aradığı çağrı (Dispo / durum yok).
+         Modlar admin/includes/SantralDinlemeServisi.php'den (yetkiye göre) -->
+    <div id="dinlemeKutu" class="card arama-kart mb-3 d-none border-info">
+        <div class="card-body text-center">
+            <div class="mb-1"><i class="bi bi-headphones fs-3 text-info"></i></div>
+            <div class="fw-bold" id="dinlemeKim">—</div>
+            <div class="small text-muted mb-2" id="dinlemeDurum">Bağlanıyor…</div>
+            <div class="sure small mb-2" id="dinlemeSure">00:00</div>
+            <div class="btn-group w-100 mb-2" role="group" id="dinlemeModlar"></div>
+            <button class="btn btn-outline-danger btn-sm w-100" id="btnDinlemeKapat"><i class="bi bi-x-circle"></i> Dinlemeyi bitir</button>
+        </div>
+    </div>
+
     <!-- Görüşme sonucu (Dispo): cevaplanan her çağrıdan sonra zorunlu; kaydedilmeden yeni çağrı yok.
          Başvuru sunucuda bulunur ya da otomatik açılır (admin/includes/SantralCagriServisi.php) -->
     <div id="sonucKutu" class="card arama-kart mb-3 d-none border-primary">
@@ -179,7 +192,7 @@ $impersonate = Auth::isImpersonating();
 <script src="https://code.jquery.com/jquery-3.7.1.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 <script src="/admin/assets/js/vendor/jssip.min.js?v=3.10.1"></script>
-<script src="/admin/assets/js/santral-telefon.js?v=11"></script>
+<script src="/admin/assets/js/santral-telefon.js?v=12"></script>
 <?php endif; ?>
 </body>
 </html>

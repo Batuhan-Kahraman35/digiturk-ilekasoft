@@ -10,6 +10,7 @@
  *   talep_goruldu talep_id    : reddedilen talep mesajı kapatıldı
  *   onayli_gec talep_id       : onaylanan talebi uygula
  *   nabiz                     : pencere açık (her dakika)
+ *   dinleme_mod dahili, mod   : canlı dinlemede mod değişimi (kısmi yetki: dinleme yeniden başlatılır)
  *
  * Takım lideri (header):
  *   bekleyenler               : onaylayabileceği talepler
@@ -44,7 +45,7 @@ $departman  = (int)($_SESSION['user_departman_id'] ?? 0);
 $action     = (string)($_POST['action'] ?? '');
 $servis     = new SantralTemsilciDurum();
 
-$temsilciIslemleri = ['anlik', 'gec', 'talep', 'talep_iptal', 'talep_goruldu', 'onayli_gec', 'nabiz', 'otomatik_mola', 'otomatik_donus'];
+$temsilciIslemleri = ['anlik', 'gec', 'talep', 'talep_iptal', 'talep_goruldu', 'onayli_gec', 'nabiz', 'otomatik_mola', 'otomatik_donus', 'dinleme_mod'];
 if (in_array($action, $temsilciIslemleri, true) && Auth::isImpersonating()) {
     santralDurumCevap(403, ['success' => false, 'message' => 'Başka kullanıcı olarak girişte kullanılamaz.']);
 }
@@ -97,6 +98,12 @@ try {
         // Kör aktarma: telefon penceresindeki "Aktar" listesi
         case 'aktarma_hedefleri':
             santralDurumCevap(200, ['success' => true, 'hedefler' => $servis->aktarmaHedefleri($kid)]);
+
+        // Canlı dinleme: telefon penceresinde mod değişimi (yetki ve kapsam servis içinde)
+        case 'dinleme_mod':
+            require_once __DIR__ . '/../includes/SantralDinlemeServisi.php';
+            $r = (new SantralDinlemeServisi())->modDegistir($kid, $departman, (string)($_POST['dahili'] ?? ''), (string)($_POST['mod'] ?? ''));
+            santralDurumCevap(200, ['success' => true, 'message' => $r['mesaj']]);
 
         case 'bekleyenler':
             if (!$servis->onayciDepartmanMi($departman)) santralDurumCevap(200, ['success' => true, 'talepler' => []]);

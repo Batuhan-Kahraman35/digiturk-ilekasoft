@@ -28,6 +28,11 @@
     var temsilci = null, temsilciBas = 0, temsilciSaat = null, nabizSayaci = null, talepSayaci = null;
     var onayUygulaniyor = false, secimAnahtari = '';
     var CAGRI_DURUMLARI = ['caliyor', 'cagrida', 'dispo'];
+    // Canlı dinleme: { s, dahili, modlar[], mod, serbest, bas } (admin/includes/SantralDinlemeServisi.php)
+    var dinleme = null, dinlemeSayaci = null;
+    var DINLEME_AD = { dinle: 'Dinle', fisilda: 'Fısılda', katil: 'Katıl' };
+    var DINLEME_IKON = { dinle: 'bi-headphones', fisilda: 'bi-chat-left-dots', katil: 'bi-people' };
+    var DINLEME_DTMF = { dinle: '4', fisilda: '5', katil: '6' };
 
     // ─── Yardımcılar ─────────────────────────────────────────────────────────
     function log(m) {
@@ -134,11 +139,14 @@
     };
 
     function oturumBagla(s) {
-        // Tek hat: görüşmedeyken, Dispo'dayken ya da çağrı almayan durumda (Mola...) gelen çağrı reddedilir.
+        // Canlı dinleme çağrısı (santral X-Dinleme başlığı): ayrı akış, durum / Dispo / çağrı kaydı yok
+        if (s.direction === 'incoming' && dinlemeBasligi(s) !== null) { dinlemeBagla(s); return; }
+        // Tek hat: görüşmedeyken, dinlemedeyken, Dispo'dayken ya da çağrı almayan durumda (Mola...) gelen çağrı reddedilir.
         // Reddedilen çağrı da başvuruya "Cevapsız gelen çağrı" olarak yazılır.
-        if (s.direction === 'incoming' && (oturum || bekleyenSonuc || !cagriAlabilir())) {
-            var neden = oturum ? 'temsilci başka görüşmedeydi' : (bekleyenSonuc ? 'temsilci görüşme sonucu giriyordu'
-                      : 'temsilci "' + temsilci.durum.ad + '" durumundaydı');
+        if (s.direction === 'incoming' && (oturum || dinleme || bekleyenSonuc || !cagriAlabilir())) {
+            var neden = oturum ? 'temsilci başka görüşmedeydi' : (dinleme ? 'temsilci canlı dinleme yapıyordu'
+                      : (bekleyenSonuc ? 'temsilci görüşme sonucu giriyordu'
+                      : 'temsilci "' + temsilci.durum.ad + '" durumundaydı'));
             log('Gelen çağrı reddedildi (' + neden + '): ' + s.remote_identity.uri.user);
             s.terminate({ status_code: 486, reason_phrase: 'Busy Here' });
             cagriBildir({ yon: 'gelen', numara: s.remote_identity.uri.user, cevaplandi: 0, sonuc: 'gelen_cevapsiz',
@@ -243,6 +251,106 @@
         });
     }
 
+    // ─── Canlı dinleme (ChanSpy) ─────────────────────────────────────────────
+    // Canlı Panel'de "Dinle" → santral bu dahiliyi X-Dinleme başlığıyla arar (yalnız santral ekler; temsilci
+    // telefonundan gelen başlık iletilmez). Başlık: hedef dahili | izinli modlar | istenen mod | serbest geçiş (1/0).
+
+    /** X-Dinleme başlığı çözülmüş hali ya da null */
+    function dinlemeBasligi(s) {
+        var h = s._request && s._request.getHeader ? s._request.getHeader('X-Dinleme') : null;
+        if (!h) return null;
+        var p = String(h).split('|');
+        if (!/^\d{3,5}$/.test(p[0] || '')) return null;
+        var modlar = String(p[1] || '').split(',').filter(function (m) { return DINLEME_AD[m]; });
+        return { dahili: p[0], modlar: modlar, mod: DINLEME_AD[p[2]] ? p[2] : 'dinle', serbest: p[3] === '1' };
+    }
+
+    function dinlemeBagla(s) {
+        var b = dinlemeBasligi(s);
+        if (oturum || bekleyenSonuc || (dinleme && !dinleme.yenileniyor && dinleme.s.isEstablished())) {
+            log('Dinleme çağrısı reddedildi: telefon meşgul');
+            s.terminate({ status_code: 486, reason_phrase: 'Busy Here' });
+            return;
+        }
+        // Mod değişimi: eskisini santral kapatıyor, BYE gelmeden yenisi düştüyse yerelde de kapat
+        if (dinleme && dinleme.s !== s) { var eski = dinleme.s; dinleme = null; try { eski.terminate(); } catch (e) {} }
+        var ad = String(s.remote_identity.display_name || '').replace(/^Dinleme\s*/, '') || b.dahili;
+        dinleme = { s: s, dahili: b.dahili, ad: ad, modlar: b.modlar, mod: b.mod, serbest: b.serbest, bas: 0 };
+        log('Canlı dinleme: ' + ad + ' (' + b.dahili + ')');
+        $('dinlemeKim').textContent = ad + ' (' + b.dahili + ')';
+        $('dinlemeDurum').textContent = 'Bağlanıyor…';
+        dinlemeModCiz();
+
+        s.on('peerconnection', function (e) { pcBagla(e.peerconnection); });
+        s.on('accepted', function () {
+            if (!dinleme || dinleme.s !== s) return;
+            dinleme.bas = Date.now();
+            // Serbest geçişte santral "dinle" ile başlar; istenen mod farklıysa tuşu gönder
+            if (dinleme.serbest && dinleme.mod !== 'dinle') {
+                setTimeout(function () { dtmfGonder(s, DINLEME_DTMF[dinleme.mod]); }, 700);
+            }
+            dinlemeModCiz();
+            if (dinlemeSayaci) clearInterval(dinlemeSayaci);
+            dinlemeSayaci = setInterval(function () {
+                if (!dinleme || !dinleme.bas) return;
+                var sn = Math.floor((Date.now() - dinleme.bas) / 1000);
+                $('dinlemeSure').textContent = String(Math.floor(sn / 60)).padStart(2, '0') + ':' + String(sn % 60).padStart(2, '0');
+            }, 1000);
+        });
+        var bitti = function (e) {
+            log('Dinleme bitti' + (e && e.cause ? ': ' + e.cause : ''));
+            if (!dinleme || dinleme.s !== s) return; // yerine yenisi geldi (mod değişimi)
+            dinleme = null;
+            if (dinlemeSayaci) { clearInterval(dinlemeSayaci); dinlemeSayaci = null; }
+            $('dinlemeSure').textContent = '00:00';
+            kutular();
+        };
+        s.on('ended', bitti);
+        s.on('failed', bitti);
+        kutular();
+        s.answer(secenekler); // kullanıcı Canlı Panel'den kendisi başlattı: otomatik açılır
+    }
+
+    function dtmfGonder(s, ton) {
+        try { s.sendDTMF(ton, { transportType: 'RFC2833' }); } catch (e) { log('Tuş gönderilemedi: ' + e.message); }
+    }
+
+    function dinlemeModCiz() {
+        if (!dinleme) return;
+        var acik = dinleme.s.isEstablished();
+        $('dinlemeDurum').textContent = acik ? (DINLEME_AD[dinleme.mod] + ' modunda') : 'Bağlanıyor…';
+        var kutu = $('dinlemeModlar');
+        kutu.innerHTML = '';
+        dinleme.modlar.forEach(function (m) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn-sm ' + (m === dinleme.mod ? 'btn-info' : 'btn-outline-info');
+            b.disabled = !acik;
+            b.innerHTML = '<i class="bi ' + DINLEME_IKON[m] + '"></i> ';
+            b.appendChild(document.createTextNode(DINLEME_AD[m]));
+            b.addEventListener('click', function () { dinlemeModu(m); });
+            kutu.appendChild(b);
+        });
+    }
+
+    /** Serbest geçişte DTMF (4/5/6); kısmi yetkide sunucu dinlemeyi yeni modla yeniden başlatır */
+    function dinlemeModu(m) {
+        if (!dinleme || m === dinleme.mod || !dinleme.s.isEstablished()) return;
+        if (dinleme.serbest) {
+            dtmfGonder(dinleme.s, DINLEME_DTMF[m]);
+            dinleme.mod = m;
+            log('Dinleme modu: ' + DINLEME_AD[m]);
+            dinlemeModCiz();
+            return;
+        }
+        $('dinlemeDurum').textContent = DINLEME_AD[m] + ' moduna geçiliyor…';
+        dinleme.yenileniyor = true;
+        var d = dinleme;
+        durumApi({ action: 'dinleme_mod', dahili: dinleme.dahili, mod: m })
+            .then(function () { log('Dinleme ' + DINLEME_AD[m] + ' modunda yeniden başlatılıyor'); })
+            .catch(function (e) { d.yenileniyor = false; log('Mod değiştirilemedi: ' + e.message); dinlemeModCiz(); });
+    }
+
     function sureBaslat() {
         var bas = Date.now();
         $('sure').classList.remove('d-none');
@@ -262,7 +370,8 @@
         var kayitli = ua && ua.isRegistered();
         var gelenCaliyor = oturum && oturum.direction === 'incoming' && !oturum.isEstablished();
         $('aramaKutu').classList.toggle('d-none', !oturum);
-        $('cevirKutu').classList.toggle('d-none', !kayitli || !!oturum || !!bekleyenSonuc);
+        $('cevirKutu').classList.toggle('d-none', !kayitli || !!oturum || !!bekleyenSonuc || !!dinleme);
+        $('dinlemeKutu').classList.toggle('d-none', !dinleme);
         $('sonucKutu').classList.toggle('d-none', !bekleyenSonuc || !!oturum);
         durumCiz();
         $('btnCevapla').classList.toggle('d-none', !gelenCaliyor);
@@ -286,6 +395,7 @@
             return;
         }
         if (oturum) { log('Önce mevcut görüşmeyi bitirin'); return; }
+        if (dinleme) { log('Önce canlı dinlemeyi bitirin'); return; }
         if (bekleyenSonuc) {
             log('Önce önceki görüşmenin sonucunu kaydedin');
             $('sonucKutu').classList.add('border-danger');
@@ -850,6 +960,7 @@
     });
     $('btnCevapla').addEventListener('click', function () { if (oturum) { zilDurdur(); oturum.answer(secenekler); } });
     $('btnKapat').addEventListener('click', function () { if (oturum) oturum.terminate(); });
+    $('btnDinlemeKapat').addEventListener('click', function () { if (dinleme) { try { dinleme.s.terminate(); } catch (e) {} } });
     $('btnSessiz').addEventListener('click', function () {
         if (!oturum) return;
         sessiz = !sessiz;
