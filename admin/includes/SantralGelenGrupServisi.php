@@ -96,6 +96,7 @@ final class SantralGelenGrupServisi
                    AND kby.Durum = 1
                    AND (kby.KullaniciBirimYetkileri_BaslangicTarihi IS NULL OR kby.KullaniciBirimYetkileri_BaslangicTarihi <= GETDATE())
                    AND (kby.KullaniciBirimYetkileri_BitisTarihi     IS NULL OR kby.KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())
+                   AND kby.KullaniciBirimYetkileri_Kullanici_id IS NULL   -- personel teslimi birim kaynağı değildir
             INNER JOIN KullaniciBirim b ON b.KullaniciBirim_id = kby.KullaniciBirimYetkileri_Birim_id
             WHERE h.SantralGelenGrupHatlari_Grup_id = ? AND h.Durum = 1
         ", [$grupId]) as $s) $r[(int)$s['id']] = $s['ad'];
@@ -183,7 +184,9 @@ final class SantralGelenGrupServisi
                 WHERE u.SantralGelenGrupUyeleri_Grup_id = ? AND u.Durum = 1
                   AND (u.SantralGelenGrupUyeleri_Kullanici_id IS NOT NULL OR ? = 0)
                 UNION
-                SELECT CAST(NULL AS INT), kby.KullaniciBirimYetkileri_Birim_id, 0, 'hat'
+                -- Personele teslim edilen hat yalnız o personeli, birime teslim edilen hat birimi ekler
+                SELECT kby.KullaniciBirimYetkileri_Kullanici_id,
+                       CASE WHEN kby.KullaniciBirimYetkileri_Kullanici_id IS NULL THEN kby.KullaniciBirimYetkileri_Birim_id END, 0, 'hat'
                 FROM SantralGelenGrupHatlari h
                 INNER JOIN KullaniciBirimYetkileri kby ON kby.KullaniciBirimYetkileri_VoIPHesap_id = h.SantralGelenGrupHatlari_VoIPHesaplar_id
                        AND kby.Durum = 1

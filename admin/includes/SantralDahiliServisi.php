@@ -181,7 +181,8 @@ class SantralDahiliServisi
 
         try {
             if ($aktif) {
-                $this->santralYaz($dahili, $kayit['SantralDahilileri_Sifre'], trim($personel['kullanici_ad'] . ' ' . $personel['kullanici_soyad']));
+                $this->santralYaz($dahili, $kayit['SantralDahilileri_Sifre'], trim($personel['kullanici_ad'] . ' ' . $personel['kullanici_soyad']),
+                                  $this->cikisAyari($kullaniciId));
                 $mesaj = "Dahili {$dahili} santrale işlendi.";
             } else {
                 $this->santralSil($dahili);
@@ -273,9 +274,75 @@ class SantralDahiliServisi
         $this->db->update('dbo.SantralDahilileri', $veri, ['SantralDahilileri_Kullanici_id' => $kullaniciId]);
     }
 
+    // ─── Giden arama çıkış hattı ──────────────────────────────────────────────
+
+    /**
+     * Personelin giden arama çıkışı (ps_endpoints.set_var). Sıra: personele teslim edilen hat →
+     * personelin birimine teslim edilen hat (en eski teslim önce). Yalnız "giden aramaya açık", aktif ve
+     * santralde kullanılabilen hatlar: santralde hat-<no> endpoint'i (register) veya IP doğrulamalı kanalın
+     * trunk'ı (ps_aors contact = kanal host). Uygun hat yoksa null → dialplan varsayılan CIKIS_NO'yu kullanır.
+     * Dialplan [dis-arama]: CIKIS_HAT boşsa hat-${CIKIS_NO}.
+     */
+    public function cikisAyari(int $kullaniciId): ?string
+    {
+        $adaylar = $this->db->fetchAll("
+            SELECT v.VoIPHesaplar_TelefonNo AS no, k.EntegrasyonKanallari_Host AS host,
+                   CASE WHEN ISJSON(k.EntegrasyonKanallari_Ayarlar) = 1
+                         AND JSON_VALUE(k.EntegrasyonKanallari_Ayarlar, '$.sip_dogrulama') = 'ip' THEN 1 ELSE 0 END AS ip
+            FROM KullaniciBirimYetkileri kby
+            INNER JOIN VoIPHesaplar v ON v.VoIPHesaplar_id = kby.KullaniciBirimYetkileri_VoIPHesap_id
+            INNER JOIN EntegrasyonKanallari k ON k.EntegrasyonKanallari_id = v.VoIPHesaplar_Kanal_id AND k.Durum = 1
+            INNER JOIN Kullanicilar u ON u.kullanici_id = ?
+            WHERE kby.Durum = 1
+              AND (kby.KullaniciBirimYetkileri_BaslangicTarihi IS NULL OR kby.KullaniciBirimYetkileri_BaslangicTarihi <= GETDATE())
+              AND (kby.KullaniciBirimYetkileri_BitisTarihi     IS NULL OR kby.KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())
+              AND v.VoIPHesaplar_GidenArama = 1 AND v.VoIPHesaplar_HesapDurum = 'aktif' AND v.Durum = 1
+              AND (kby.KullaniciBirimYetkileri_Kullanici_id = u.kullanici_id
+                   OR (kby.KullaniciBirimYetkileri_Kullanici_id IS NULL AND kby.KullaniciBirimYetkileri_Birim_id = u.kullanici_birim_id))
+            ORDER BY CASE WHEN kby.KullaniciBirimYetkileri_Kullanici_id IS NOT NULL THEN 0 ELSE 1 END,
+                     kby.KullaniciBirimYetkileri_BaslangicTarihi, kby.KullaniciBirimYetkileri_id
+        ", [$kullaniciId]);
+
+        foreach ($adaylar as $a) {
+            $no = preg_replace('/\D/', '', (string)$a['no']);
+            if (!preg_match('/^90\d{10}$/', $no)) continue;
+            if ($this->santralEndpointVar("hat-{$no}")) return "CIKIS_NO={$no}";
+            if ((int)$a['ip'] === 1 && ($trunk = $this->ipTrunk((string)$a['host']))) return "CIKIS_NO={$no};CIKIS_HAT={$trunk}";
+        }
+        return null;
+    }
+
+    private array $endpointOnbellek = [];
+
+    private function santralEndpointVar(string $id): bool
+    {
+        if (!array_key_exists($id, $this->endpointOnbellek)) {
+            $st = $this->santralBaglan()->prepare("SELECT COUNT(*) FROM ps_endpoints WHERE id = ?");
+            $st->execute([$id]);
+            $this->endpointOnbellek[$id] = (int)$st->fetchColumn() > 0;
+        }
+        return $this->endpointOnbellek[$id];
+    }
+
+    /** IP doğrulamalı operatörün santral trunk'ı: contact'ı kanal host'una giden aor ile aynı adlı endpoint */
+    private function ipTrunk(string $host): ?string
+    {
+        $host = trim($host);
+        if ($host === '') return null;
+        $anahtar = "trunk:{$host}";
+        if (!array_key_exists($anahtar, $this->endpointOnbellek)) {
+            $st = $this->santralBaglan()->prepare("
+                SELECT e.id FROM ps_aors a INNER JOIN ps_endpoints e ON e.id = a.id
+                WHERE a.contact = ? OR a.contact LIKE ? ORDER BY e.id LIMIT 1");
+            $st->execute(["sip:{$host}", "sip:{$host}:%"]);
+            $this->endpointOnbellek[$anahtar] = $st->fetchColumn() ?: null;
+        }
+        return $this->endpointOnbellek[$anahtar];
+    }
+
     // ─── Santral (MariaDB) yazımı ─────────────────────────────────────────────
 
-    private function santralYaz(string $dahili, string $sifre, string $adSoyad): void
+    private function santralYaz(string $dahili, string $sifre, string $adSoyad, ?string $setVar = null): void
     {
         $pdo = $this->santralBaglan();
         // Caller ID içinde tırnak/köşeli parantez kullanılamaz
@@ -295,7 +362,8 @@ class SantralDahiliServisi
                 ON DUPLICATE KEY UPDATE auth_type = 'userpass', username = VALUES(username), password = VALUES(password)
             ")->execute([$dahili, $dahili, $sifre]);
 
-            $e = self::ENDPOINT_SABLON + ['id' => $dahili, 'aors' => $dahili, 'auth' => $dahili, 'callerid' => "{$ad} <{$dahili}>"];
+            $e = self::ENDPOINT_SABLON + ['id' => $dahili, 'aors' => $dahili, 'auth' => $dahili, 'callerid' => "{$ad} <{$dahili}>",
+                                          'set_var' => $setVar];   // giden çıkış hattı (null: dialplan varsayılanı)
             $kolonlar = array_keys($e);
             $guncelle = implode(', ', array_map(fn($k) => "{$k} = VALUES({$k})", array_diff($kolonlar, ['id'])));
             $pdo->prepare(

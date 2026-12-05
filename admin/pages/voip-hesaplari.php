@@ -89,6 +89,38 @@ function hatGrupSenkronMesaji($db, int $hesapId, int $kullaniciId): string {
     }
 }
 
+/**
+ * Giden arama: hattın teslim edildiği (geçmiş dahil) personel / birim personelinin dahililerini santrale yeniden yazar,
+ * böylece çıkış hattı (ps_endpoints.set_var) hemen güncellenir. İleri tarihli teslimi gece eşitlemesi yakalar.
+ */
+function hatCikisSenkronMesaji($db, int $hesapId, int $kullaniciId): string {
+    try {
+        require_once __DIR__ . '/../includes/SantralDahiliServisi.php';
+        $kisiler = $db->fetchAll("
+            SELECT DISTINCT k.kullanici_id
+            FROM KullaniciBirimYetkileri kby
+            INNER JOIN Kullanicilar k
+                    ON k.kullanici_id = kby.KullaniciBirimYetkileri_Kullanici_id
+                    OR (kby.KullaniciBirimYetkileri_Kullanici_id IS NULL AND k.kullanici_birim_id = kby.KullaniciBirimYetkileri_Birim_id)
+            INNER JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id AND d.Durum = 1
+            WHERE kby.KullaniciBirimYetkileri_VoIPHesap_id = ? AND k.kullanici_durum = 1", [$hesapId]);
+        if (!$kisiler) return '';
+        $servis = new SantralDahiliServisi($db);
+        $hata = 0;
+        foreach ($kisiler as $p) {
+            if (!$servis->senkron((int)$p['kullanici_id'], $kullaniciId)['success']) $hata++;
+        }
+        return ' Giden arama: ' . count($kisiler) . ' dahili güncellendi' . ($hata ? " ({$hata} hatalı, gece eşitlemesi yeniden dener)" : '') . '.';
+    } catch (Throwable $e) {
+        error_log('[voip-hesaplari] cikis senkron: ' . $e->getMessage());
+        return ' Giden arama santrale yazılamadı: ' . $e->getMessage();
+    }
+}
+
+function hatGidenAcik($db, int $hesapId): bool {
+    return (int)($db->fetchOne("SELECT VoIPHesaplar_GidenArama AS g FROM VoIPHesaplar WHERE VoIPHesaplar_id = ?", [$hesapId])['g'] ?? 0) === 1;
+}
+
 // ─── AJAX ─────────────────────────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (ob_get_level()) ob_end_clean();
@@ -153,6 +185,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         v.VoIPHesaplar_TelefonNo,
                         v.VoIPHesaplar_Aciklama,
                         v.VoIPHesaplar_HesapDurum,
+                        v.VoIPHesaplar_GidenArama,
                         v.Durum,
                         CASE WHEN ISNULL(v.VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
                         $ipDogrulamaSql AS IpDogrulama,
@@ -162,9 +195,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         CONVERT(VARCHAR(19), v.VoIPHesaplar_BaglantiTarihi, 120) as BaglantiTarihi,
                         k.EntegrasyonKanallari_KanalAdi,
                         e.Entegrasyonlar_Adi as OperatorAdi,
-                        (SELECT STRING_AGG(kb.KullaniciBirim_Adi, ', ')
+                        -- Personel teslimi @Ad Soyad|Birim olarak gelir, istemci personel rozeti çizer
+                        (SELECT STRING_AGG(CASE WHEN ku.kullanici_id IS NOT NULL
+                                                THEN CONCAT('@', LTRIM(RTRIM(CONCAT(ku.kullanici_ad, ' ', ku.kullanici_soyad))), '|', kb.KullaniciBirim_Adi)
+                                                ELSE kb.KullaniciBirim_Adi END, ', ')
                          FROM KullaniciBirimYetkileri kby
                          JOIN KullaniciBirim kb ON kby.KullaniciBirimYetkileri_Birim_id = kb.KullaniciBirim_id
+                         LEFT JOIN Kullanicilar ku ON ku.kullanici_id = kby.KullaniciBirimYetkileri_Kullanici_id
                          WHERE kby.KullaniciBirimYetkileri_VoIPHesap_id = v.VoIPHesaplar_id AND kby.Durum = 1
                            AND (kby.KullaniciBirimYetkileri_BaslangicTarihi IS NULL OR kby.KullaniciBirimYetkileri_BaslangicTarihi <= GETDATE())
                            AND (kby.KullaniciBirimYetkileri_BitisTarihi     IS NULL OR kby.KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())) AS Birimler
@@ -345,7 +382,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $id  = (int)($_POST['id'] ?? 0);
                 $row = $db->fetchOne("
                     SELECT VoIPHesaplar_id, VoIPHesaplar_Kanal_id, VoIPHesaplar_TelefonNo, VoIPHesaplar_Aciklama,
-                           VoIPHesaplar_HesapDurum,
+                           VoIPHesaplar_HesapDurum, VoIPHesaplar_GidenArama,
                            CASE WHEN ISNULL(VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar
                     FROM VoIPHesaplar WHERE VoIPHesaplar_id = ?", [$id]);
                 echo json_encode($row ? ['success' => true, 'data' => $row] : ['success' => false, 'message' => 'Hesap bulunamadı.']);
@@ -361,6 +398,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $durum    = (string)($_POST['hesap_durum'] ?? 'aktif');
                 $sifre    = (string)($_POST['sip_sifre'] ?? '');
                 $sifreSil = ($_POST['sifre_sil'] ?? '') === '1';
+                $giden    = ($_POST['giden_arama'] ?? '') === '1' ? 1 : 0;
 
                 if (!in_array($durum, ['aktif', 'bloke', 'pasif'], true)) $durum = 'aktif';
                 if (strlen($telefon) === 10) $telefon = '90' . $telefon;
@@ -383,6 +421,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'VoIPHesaplar_TelefonNo'  => $telefon,
                     'VoIPHesaplar_Aciklama'   => $aciklama !== '' ? mb_substr($aciklama, 0, 255) : null,
                     'VoIPHesaplar_HesapDurum' => $durum,
+                    'VoIPHesaplar_GidenArama' => $giden,
                     'GuncelleyenKullanici'    => $user['kullanici_id'],
                     'GuncellemeTarihi'        => $now,
                 ];
@@ -392,8 +431,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 elseif ($sifre !== '') $veri['VoIPHesaplar_SipSifre'] = mb_substr($sifre, 0, 255);
 
                 if ($id) {
+                    // Giden açık / kapalı, numara, durum veya kanal değişimi çıkış hattını etkiler
+                    $eski = $db->fetchOne("SELECT VoIPHesaplar_GidenArama AS g, VoIPHesaplar_TelefonNo AS t, VoIPHesaplar_HesapDurum AS d, VoIPHesaplar_Kanal_id AS k
+                                           FROM VoIPHesaplar WHERE VoIPHesaplar_id = ?", [$id]);
                     $db->update('VoIPHesaplar', $veri, ['VoIPHesaplar_id' => $id]);
                     $mesaj = 'Hesap güncellendi.';
+                    if ($eski && ((int)$eski['g'] === 1 || $giden === 1)
+                        && ((int)$eski['g'] !== $giden || $eski['t'] !== $telefon || $eski['d'] !== $durum || (int)$eski['k'] !== $kanalId)) {
+                        $mesaj .= hatCikisSenkronMesaji($db, $id, (int)$user['kullanici_id']);
+                    }
                 } else {
                     $veri += ['OlusturanKullanici' => $user['kullanici_id'], 'OlusturmaTarihi' => $now, 'Durum' => 1];
                     $db->insert('VoIPHesaplar', $veri);
@@ -425,13 +471,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $liste]);
                 break;
 
+            // Teslim modalı: birimi olan aktif personel (birim kısıtlıysa yalnız izinli birimler)
+            case 'personel_select': {
+                $w = ''; $p = [];
+                if ($birimKisitli) {
+                    if (empty($izinliBirimler)) { echo json_encode(['success' => true, 'data' => []]); break; }
+                    $w = ' AND k.kullanici_birim_id IN (' . implode(',', array_fill(0, count($izinliBirimler), '?')) . ')';
+                    $p = $izinliBirimler;
+                }
+                $liste = $db->fetchAll("
+                    SELECT k.kullanici_id, LTRIM(RTRIM(CONCAT(k.kullanici_ad, ' ', k.kullanici_soyad))) AS ad,
+                           b.KullaniciBirim_Adi AS birim, d.SantralDahilileri_DahiliNo AS dahili
+                    FROM Kullanicilar k
+                    INNER JOIN KullaniciBirim b ON b.KullaniciBirim_id = k.kullanici_birim_id
+                    LEFT JOIN SantralDahilileri d ON d.SantralDahilileri_Kullanici_id = k.kullanici_id AND d.Durum = 1
+                    WHERE k.kullanici_durum = 1$w
+                    ORDER BY ad", $p);
+                echo json_encode(['success' => true, 'data' => $liste]);
+                break;
+            }
+
             case 'teslim_et':
                 if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
                 $hesapId = (int)($_POST['hesap_id'] ?? 0);
                 $birimId = (int)($_POST['birim_id'] ?? 0);
                 $tarih   = $_POST['tarih'] ?? '';
+                // Personele teslim: kayıt personelin birimiyle açılır (Birim_id zorunlu), Kullanici_id personeli işaretler
+                $teslimKullanici = ($_POST['hedef'] ?? '') === 'personel' ? (int)($_POST['kullanici_id'] ?? 0) : 0;
+                if ($teslimKullanici) {
+                    $pk = $db->fetchOne("SELECT kullanici_birim_id FROM Kullanicilar WHERE kullanici_id = ? AND kullanici_durum = 1", [$teslimKullanici]);
+                    if (!$pk) { echo json_encode(['success' => false, 'message' => 'Personel bulunamadı veya pasif.']); break; }
+                    $birimId = (int)($pk['kullanici_birim_id'] ?? 0);
+                    if (!$birimId) { echo json_encode(['success' => false, 'message' => 'Personelin birimi tanımlı değil; önce kullanıcıya birim atayın.']); break; }
+                    if ($birimKisitli && !in_array($birimId, $izinliBirimler, true)) { echo json_encode(['success' => false, 'message' => 'Bu personelin birimine yetkiniz yok.']); break; }
+                }
                 if (!$hesapId || !$birimId || $tarih === '') {
-                    echo json_encode(['success' => false, 'message' => 'Hesap, birim ve teslim tarihi zorunludur.']); break;
+                    echo json_encode(['success' => false, 'message' => 'Hesap, birim / personel ve teslim tarihi zorunludur.']); break;
                 }
                 // Bloke hesaba işlem yapılamaz
                 $hd = $db->fetchOne("SELECT VoIPHesaplar_HesapDurum FROM VoIPHesaplar WHERE VoIPHesaplar_id = ?", [$hesapId]);
@@ -446,11 +521,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                       AND (KullaniciBirimYetkileri_BitisTarihi     IS NULL OR KullaniciBirimYetkileri_BitisTarihi     >= GETDATE())
                 ", [$hesapId]);
                 if ((int)($aktif['c'] ?? 0) > 0) {
-                    echo json_encode(['success' => false, 'message' => 'Bu hesap zaten bir birime teslim edilmiş. Önce iade alın.']); break;
+                    echo json_encode(['success' => false, 'message' => 'Bu hesap zaten bir birime / personele teslim edilmiş. Önce iade alın.']); break;
                 }
                 $now = date('Y-m-d H:i:s');
                 $ok = $db->insert('KullaniciBirimYetkileri', [
                     'KullaniciBirimYetkileri_Birim_id'        => $birimId,
+                    'KullaniciBirimYetkileri_Kullanici_id'    => $teslimKullanici ?: null,
                     'KullaniciBirimYetkileri_VoIPHesap_id'    => $hesapId,
                     'KullaniciBirimYetkileri_BaslangicTarihi' => $tarih,
                     'KullaniciBirimYetkileri_BitisTarihi'     => null,
@@ -460,8 +536,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'GuncelleyenKullanici'                    => $user['kullanici_id'],
                     'GuncellemeTarihi'                        => $now,
                 ]);
-                $mesaj = $ok ? 'Hesap birime teslim edildi.' : 'Teslim kaydı oluşturulamadı.';
+                $mesaj = $ok ? ($teslimKullanici ? 'Hesap personele teslim edildi.' : 'Hesap birime teslim edildi.') : 'Teslim kaydı oluşturulamadı.';
                 if ($ok) $mesaj .= hatGrupSenkronMesaji($db, $hesapId, (int)$user['kullanici_id']);
+                if ($ok && hatGidenAcik($db, $hesapId)) $mesaj .= hatCikisSenkronMesaji($db, $hesapId, (int)$user['kullanici_id']);
                 echo json_encode(['success' => (bool)$ok, 'message' => $mesaj]);
                 break;
 
@@ -497,7 +574,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'GuncellemeTarihi'                    => $now,
                     ], ['KullaniciBirimYetkileri_id' => $k['KullaniciBirimYetkileri_id']]);
                 }
-                echo json_encode(['success' => true, 'message' => 'Hesap iade alındı.' . hatGrupSenkronMesaji($db, $hesapId, (int)$user['kullanici_id'])]);
+                echo json_encode(['success' => true, 'message' => 'Hesap iade alındı.' . hatGrupSenkronMesaji($db, $hesapId, (int)$user['kullanici_id'])
+                    . (hatGidenAcik($db, $hesapId) ? hatCikisSenkronMesaji($db, $hesapId, (int)$user['kullanici_id']) : '')]);
                 break;
 
             default:
@@ -680,7 +758,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <th>Kanal</th>
                                     <th>Telefon No</th>
                                     <th>Açıklama</th>
-                                    <th>Birim</th>
+                                    <th>Teslim (Birim / Personel)</th>
                                     <th>Hesap Durumu</th>
                                     <th>SIP Şifre</th>
                                     <th>Bağlantı Durumu</th>
@@ -765,6 +843,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <option value="bloke">Bloke</option>
                         <option value="pasif">Pasif</option>
                     </select>
+                </div>
+                <div class="mb-3">
+                    <div class="form-check form-switch">
+                        <input class="form-check-input" type="checkbox" role="switch" id="h_giden" name="h_giden" value="1">
+                        <label class="form-check-label" for="h_giden">Giden aramaya açık</label>
+                    </div>
+                    <div class="form-text">Açıksa teslim edilen personel / birim bu numaradan dışarı arar (önce personel hattı, sonra birim hattı). Kapalıysa yalnız gelen arama alır.</div>
                 </div>
                 <div class="alert alert-info py-2 small mb-2 d-none" id="h_ip_not">
                     <i class="bi bi-hdd-network"></i> Bu kanal <strong>IP ile doğrulanır</strong>: operatör santrali IP adresinden tanır, SIP şifresi gerekmez.
@@ -867,17 +952,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <div class="modal-dialog">
         <div class="modal-content">
             <div class="modal-header bg-success text-white">
-                <h5 class="modal-title"><i class="bi bi-box-arrow-in-down"></i> Hesabı Birime Teslim Et</h5>
+                <h5 class="modal-title"><i class="bi bi-box-arrow-in-down"></i> Hesabı Teslim Et</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
                 <input type="hidden" id="teslim_hesap_id">
                 <p class="text-muted small mb-3" id="teslim_hesap_bilgi"></p>
                 <div class="mb-3">
+                    <label class="form-label d-block">Teslim Edilecek</label>
+                    <div class="btn-group w-100" role="group">
+                        <input type="radio" class="btn-check" name="teslim_hedef" id="teslim_hedef_birim" value="birim" checked>
+                        <label class="btn btn-outline-success" for="teslim_hedef_birim"><i class="bi bi-diagram-3"></i> Birim</label>
+                        <input type="radio" class="btn-check" name="teslim_hedef" id="teslim_hedef_personel" value="personel">
+                        <label class="btn btn-outline-success" for="teslim_hedef_personel"><i class="bi bi-person"></i> Personel</label>
+                    </div>
+                </div>
+                <div class="mb-3" id="teslim_birim_kutu">
                     <label class="form-label">Birim <span class="text-danger">*</span></label>
                     <select class="form-select" id="teslim_birim">
                         <option value="">— Birim seçin —</option>
                     </select>
+                    <div class="form-text">Birimdeki tüm personel bu hattı kullanabilir.</div>
+                </div>
+                <div class="mb-3 d-none" id="teslim_personel_kutu">
+                    <label class="form-label">Personel <span class="text-danger">*</span></label>
+                    <select class="form-select" id="teslim_personel">
+                        <option value="">— Personel seçin —</option>
+                    </select>
+                    <div class="form-text">Hat yalnız bu personele ait olur; kayıt personelin birimiyle açılır.</div>
                 </div>
                 <div class="mb-2">
                     <label class="form-label">Teslim Tarihi <span class="text-danger">*</span></label>
@@ -967,6 +1069,7 @@ $(document).ready(function () {
     iadeModal   = new bootstrap.Modal(document.getElementById('iadeModal'));
     hesapModal  = new bootstrap.Modal(document.getElementById('hesapModal'));
     $('#btnTeslimKaydet').on('click', teslimKaydet);
+    $('input[name="teslim_hedef"]').on('change', teslimHedefGuncelle);
     $('#btnIadeKaydet').on('click', iadeKaydet);
     $('#btnHesapKaydet').on('click', hesapKaydet);
     $('#h_durum').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#hesapModal') });
@@ -1028,7 +1131,13 @@ function birimSelectDoldur() {
 
 function birimBadges(str) {
     if (!str) return '<span class="text-muted">-</span>';
-    return String(str).split(', ').map(b => `<span class="badge text-bg-light border me-1">${htmlEncode(b)}</span>`).join('');
+    return String(str).split(', ').map(function (b) {
+        if (b.charAt(0) === '@') {   // personel teslimi: "@Ad Soyad|Birim"
+            const [ad, birim] = b.substring(1).split('|');
+            return `<span class="badge text-bg-primary me-1" title="Personel · ${htmlEncode(birim || '')}"><i class="bi bi-person"></i> ${htmlEncode(ad)}</span>`;
+        }
+        return `<span class="badge text-bg-light border me-1">${htmlEncode(b)}</span>`;
+    }).join('');
 }
 
 function hesapListele() {
@@ -1052,7 +1161,9 @@ function hesapListele() {
                 <td>${idx + 1}</td>
                 <td><small>${htmlEncode(v.OperatorAdi)}</small></td>
                 <td><small>${htmlEncode(v.EntegrasyonKanallari_KanalAdi)}</small></td>
-                <td><strong>${htmlEncode(v.VoIPHesaplar_TelefonNo)}</strong></td>
+                <td><strong>${htmlEncode(v.VoIPHesaplar_TelefonNo)}</strong><br>${parseInt(v.VoIPHesaplar_GidenArama) === 1
+                    ? '<span class="badge text-bg-success" title="Gelen ve giden aramada kullanılır"><i class="bi bi-arrow-left-right"></i> Gelen + Giden</span>'
+                    : '<span class="badge text-bg-light border" title="Giden aramaya kapalı; çıkış numarası olarak seçilmez"><i class="bi bi-telephone-inbound"></i> Yalnız Gelen</span>'}</td>
                 <td><small>${htmlEncode(v.VoIPHesaplar_Aciklama || '-')}</small></td>
                 <td>${birimBadges(v.Birimler)}</td>
                 <td>${durumBadge(v.VoIPHesaplar_HesapDurum)}</td>
@@ -1170,6 +1281,7 @@ function hesapAc(id) {
         $('#hesapModalBaslik').html('<i class="bi bi-telephone-plus"></i> Yeni Hat');
         $('#h_telefon, #h_aciklama').val('');
         $('#h_durum').val('aktif').trigger('change');
+        $('#h_giden').prop('checked', false);
         $('#h_sifre_var, #h_sifre_sil_kutu').addClass('d-none');
         kanalModalKur(0, () => hesapModal.show());
         return;
@@ -1181,6 +1293,7 @@ function hesapAc(id) {
         $('#h_telefon').val(d.VoIPHesaplar_TelefonNo);
         $('#h_aciklama').val(d.VoIPHesaplar_Aciklama || '');
         $('#h_durum').val(d.VoIPHesaplar_HesapDurum || 'aktif').trigger('change');
+        $('#h_giden').prop('checked', parseInt(d.VoIPHesaplar_GidenArama) === 1);
         const sifreVar = parseInt(d.SifreVar) === 1;
         $('#h_sifre_var, #h_sifre_sil_kutu').toggleClass('d-none', !sifreVar);
         kanalModalKur(d.VoIPHesaplar_Kanal_id, () => hesapModal.show());
@@ -1197,6 +1310,7 @@ function hesapKaydet() {
         hesap_durum: $('#h_durum').val(),
         sip_sifre  : $('#h_sifre').val(),
         sifre_sil  : $('#h_sifre_sil').is(':checked') ? '1' : '0',
+        giden_arama: $('#h_giden').is(':checked') ? '1' : '0',
     };
     if (!veri.kanal_id) { Swal.fire('Uyarı', 'Lütfen kanal seçin.', 'warning'); return; }
     if (!veri.telefon)  { Swal.fire('Uyarı', 'Lütfen telefon numarası girin.', 'warning'); return; }
@@ -1348,7 +1462,7 @@ function bugunStr() {
 // ===== Teslim Et =====
 function teslimAc(id, tel) {
     $('#teslim_hesap_id').val(id);
-    $('#teslim_hesap_bilgi').html('<i class="bi bi-telephone"></i> <strong>' + tel + '</strong> numaralı hesap birime teslim edilecek.');
+    $('#teslim_hesap_bilgi').html('<i class="bi bi-telephone"></i> <strong>' + tel + '</strong> numaralı hesap birime veya personele teslim edilecek.');
     $('#teslim_tarih').val(bugunStr());
 
     const $sel = $('#teslim_birim');
@@ -1360,18 +1474,45 @@ function teslimAc(id, tel) {
     $sel.val('');
     $sel.select2({ theme: 'bootstrap-5', width: '100%', placeholder: '— Birim seçin —', dropdownParent: $('#teslimModal') });
 
-    teslimModal.show();
+    $('#teslim_hedef_birim').prop('checked', true);
+    teslimHedefGuncelle();
+    personelSelectKur(() => teslimModal.show());
+}
+
+// Personel listesi her açılışta tazelenir (yeni kullanıcı / birim değişikliği)
+function personelSelectKur(sonra) {
+    $.post(pageUrl, { action: 'personel_select' }, function (r) {
+        const $sel = $('#teslim_personel');
+        if ($sel.hasClass('select2-hidden-accessible')) $sel.select2('destroy');
+        $sel.find('option:not(:first)').remove();
+        ((r && r.success) ? r.data : []).forEach(function (p) {
+            const ek = htmlEncode(p.birim) + (p.dahili ? ' · dahili ' + htmlEncode(p.dahili) : '');
+            $sel.append(`<option value="${parseInt(p.kullanici_id)}">${htmlEncode(p.ad)} — ${ek}</option>`);
+        });
+        $sel.val('');
+        $sel.select2({ theme: 'bootstrap-5', width: '100%', placeholder: '— Personel seçin —', dropdownParent: $('#teslimModal') });
+        sonra();
+    });
+}
+
+function teslimHedefGuncelle() {
+    const personel = $('input[name="teslim_hedef"]:checked').val() === 'personel';
+    $('#teslim_birim_kutu').toggleClass('d-none', personel);
+    $('#teslim_personel_kutu').toggleClass('d-none', !personel);
 }
 
 function teslimKaydet() {
-    const hesapId = $('#teslim_hesap_id').val();
-    const birimId = $('#teslim_birim').val();
-    const tarih   = $('#teslim_tarih').val();
-    if (!birimId) { Swal.fire('Uyarı', 'Lütfen bir birim seçin.', 'warning'); return; }
+    const hesapId  = $('#teslim_hesap_id').val();
+    const hedef    = $('input[name="teslim_hedef"]:checked').val();
+    const birimId  = $('#teslim_birim').val();
+    const personel = $('#teslim_personel').val();
+    const tarih    = $('#teslim_tarih').val();
+    if (hedef === 'personel' && !personel) { Swal.fire('Uyarı', 'Lütfen bir personel seçin.', 'warning'); return; }
+    if (hedef !== 'personel' && !birimId)  { Swal.fire('Uyarı', 'Lütfen bir birim seçin.', 'warning'); return; }
     if (!tarih)   { Swal.fire('Uyarı', 'Lütfen teslim tarihi seçin.', 'warning'); return; }
 
     const $btn = $('#btnTeslimKaydet').prop('disabled', true);
-    $.post(pageUrl, { action: 'teslim_et', hesap_id: hesapId, birim_id: birimId, tarih: tarih }, function (r) {
+    $.post(pageUrl, { action: 'teslim_et', hesap_id: hesapId, hedef: hedef, birim_id: birimId, kullanici_id: personel, tarih: tarih }, function (r) {
         if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
         teslimModal.hide();
         Swal.fire('Başarılı', r.message, 'success');
