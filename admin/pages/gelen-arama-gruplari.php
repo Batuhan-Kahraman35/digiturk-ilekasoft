@@ -567,7 +567,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <table id="grupTable" class="table table-bordered table-striped table-hover w-100">
                             <thead><tr>
                                 <th style="width:50px">Sıra</th><th>Grup</th><th>Hatlar</th><th>Üyeler</th><th class="text-end">Temsilci</th>
-                                <th>Strateji</th><th>Çalma / Bekleme</th><th>Santral</th><th class="text-center">Aktif</th><th style="width:120px">İşlemler</th>
+                                <th>Strateji</th><th>Çalma / Bekleme</th><th>Santral</th><th class="text-center">Aktif</th><th style="width:160px">İşlemler</th>
                             </tr></thead>
                             <tbody></tbody>
                         </table>
@@ -772,6 +772,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                        : (g.senk ? `<span class="badge text-bg-success" title="${esc(g.senk)}"><i class="bi bi-check2"></i> Yazıldı</span>` : '<span class="text-muted">—</span>'),
                 g.aktif == 1 ? '<span class="badge text-bg-success">Aktif</span>' : '<span class="badge text-bg-secondary">Pasif</span>',
                 `<button class="btn btn-sm btn-outline-primary" onclick="grupAc(${g.id})" title="Düzenle / üyeler"><i class="bi bi-pencil"></i></button> `
+                + (yetki.ekle ? `<button class="btn btn-sm btn-outline-info" onclick="grupAc(${g.id}, true)" title="Kopyala (hatlar hariç)"><i class="bi bi-copy"></i></button> ` : '')
                 + (yetki.duzenle ? `<button class="btn btn-sm btn-outline-secondary" onclick="senkron(${g.id})" title="Santrale yeniden yaz"><i class="bi bi-arrow-repeat"></i></button> ` : '')
                 + (yetki.sil ? `<button class="btn btn-sm btn-outline-danger" onclick="sil(${g.id})" title="Sil"><i class="bi bi-trash"></i></button>` : '')
             ]);
@@ -801,7 +802,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $('#g_hat_birim_bilgi').toggleClass('d-none', !acik);
     }
 
-    function grupAc(id) {
+    // kopya: kaynak grubun ayarlarıyla yeni grup açılır; hatlar kopyalanmaz (bir hat yalnız bir grupta olabilir)
+    function grupAc(id, kopya) {
         $('#grupForm')[0].reset();
         $('#g_hat_birim_bilgi').text('Kayıttan sonra bağlı hatların teslim birimi kullanılır.');
         hatBirimiUygula();
@@ -835,6 +837,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             secimKur('#g_periyodik', String(g.SantralGelenGruplari_PeriyodikSes_ID || '0'));
             secimKur('#g_kimseYok', String(g.SantralGelenGruplari_KimseYokSes_ID || '0'));
             $('#g_periyodikSn').val(g.SantralGelenGruplari_PeriyodikSn || 30);
+            if (kopya) {
+                $('#g_id').val('');
+                $('#g_ad').val((g.SantralGelenGruplari_Ad + ' (kopya)').substring(0, 100));
+                secimKur('#g_hatlar', []);
+                if (g.hat_birimi) $('#g_hat_birim_bilgi').text('Kopyada hat yok: kaydetmeden önce en az bir hat seçin.');
+                $('#uyeAlan').addClass('d-none');
+                $('#grupModalBaslik').text('Grubu kopyala');
+                grupModal.show();
+                return;
+            }
             uyeListele(id);
             grupModal.show();
         }, 'json');
