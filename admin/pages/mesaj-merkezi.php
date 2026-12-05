@@ -136,6 +136,7 @@ function konusmaYorumlari(Database $db, array $k): array
                y.MesajYorumlari_Hesap_id AS hesap_id, h.MesajHesaplari_Kanal_id AS kanal_id,
                CASE WHEN y.MesajYorumlari_OzelYanitTarihi IS NULL THEN 0 ELSE 1 END AS ozel,
                CASE WHEN DATEDIFF(HOUR, y.MesajYorumlari_YorumTarihi, GETDATE()) <= 168 THEN 1 ELSE 0 END AS ozel_suresi,
+               CASE WHEN y.MesajYorumlari_UstYorumID IS NULL THEN 0 ELSE 1 END AS alt_yorum,
                CONVERT(VARCHAR(19), y.MesajYorumlari_YorumTarihi, 120) AS tarih,
                yn.metin AS yanit, yn.yanitlayan
         FROM MesajYorumlari y
@@ -566,6 +567,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                            CASE WHEN y.MesajYorumlari_GizlemeTarihi IS NULL THEN 0 ELSE 1 END AS panel_gizli,
                            CASE WHEN y.MesajYorumlari_OzelYanitTarihi IS NULL THEN 0 ELSE 1 END AS ozel,
                            CASE WHEN DATEDIFF(HOUR, y.MesajYorumlari_YorumTarihi, GETDATE()) <= 168 THEN 1 ELSE 0 END AS ozel_suresi,
+                           CASE WHEN y.MesajYorumlari_UstYorumID IS NULL THEN 0 ELSE 1 END AS alt_yorum,
                            CONVERT(VARCHAR(19), y.MesajYorumlari_YorumTarihi, 120) AS tarih,
                            c.tanim_MesajKanallari_Kod AS kanal_kod, c.tanim_MesajKanallari_Simge AS simge, c.tanim_MesajKanallari_Renk AS renk,
                            h.MesajHesaplari_HesapAdi AS hesap_adi,
@@ -1435,6 +1437,7 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
                 <div class="form-text" id="yorumBilgi">
                     <b>Herkese açık yanıt</b> yorumun altında görünür. <b>Özel mesaj</b> kişiye DM olarak gider (yorum başına bir kez, 7 gün içinde).
                 </div>
+                <div class="alert alert-warning small py-2 mt-2 mb-0 d-none" id="yorumOzelNeden"></div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Vazgeç</button>
@@ -2169,8 +2172,12 @@ $sablonDegiskenleri = ['{ad}' => 'Kişinin adı', '{ad_soyad}' => 'Kişinin adı
             $('#yorumOzet').html(`<b>${esc(yorumKisiAd(aktifYorum))}</b>: ${esc(aktifYorum.metin || '')}`);
             $('#yorumMetin').val('');
             yorumSablonlari();
-            const ozelOlur = !+aktifYorum.ozel && +aktifYorum.ozel_suresi;
-            $('#yorumOzelBtn').prop('disabled', !ozelOlur).attr('title', ozelOlur ? '' : (+aktifYorum.ozel ? 'Bu yoruma özel mesaj gönderildi' : '7 gün geçti'));
+            // Meta alt yoruma (başka yoruma verilen cevaba) özel mesaj izni vermiyor: (#100) alt kod 2534025
+            const ozelOlur = !+aktifYorum.ozel && +aktifYorum.ozel_suresi && !+aktifYorum.alt_yorum;
+            const ozelNeden = +aktifYorum.alt_yorum ? 'Bu yorum başka bir yoruma verilmiş cevap; Meta bu tür yorumlara özel mesaj izni vermiyor. Herkese açık yanıtla kişiyi DM\'e davet edebilirsiniz.'
+                : (+aktifYorum.ozel ? 'Bu yoruma özel mesaj gönderildi' : '7 gün geçti');
+            $('#yorumOzelBtn').prop('disabled', !ozelOlur).attr('title', ozelOlur ? '' : ozelNeden);
+            $('#yorumOzelNeden').text(+aktifYorum.alt_yorum ? ozelNeden : '').toggleClass('d-none', !+aktifYorum.alt_yorum);
             bootstrap.Modal.getOrCreateInstance('#yorumModal').show();
         }
         $('#yorumAcikBtn').on('click', () => yorumYanitla('acik'));
