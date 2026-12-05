@@ -357,7 +357,9 @@ class MesajGonderim
     private static function hata(array $r): string
     {
         $e = $r['data']['error'] ?? [];
-        $m = (string)($e['error_user_msg'] ?? $e['message'] ?? ('HTTP ' . $r['kod']));
+        $m = (string)(($e['error_user_msg'] ?? '') ?: ($e['message'] ?? '') ?: ('HTTP ' . $r['kod']));
+        if (!empty($e['error_subcode'])) $m .= " [alt kod $e[error_subcode]]";
+        if (!empty($e['fbtrace_id']))    $m .= " [trace $e[fbtrace_id]]";
         return isset($e['code']) ? "($e[code]) $m" : $m;
     }
 
