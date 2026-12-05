@@ -12,9 +12,13 @@
  *       sip_transport : udp (varsayılan) | tcp | tls
  *       sip_domain    : SIP URI alan adı (varsayılan Host)
  *       sip_kullanici : SIP kullanıcı adı kalıbı, {no} = TelefonNo (varsayılan "{no}")
+ *       sip_dogrulama : sifre (varsayılan) | ip — ip: operatör santrali IP'sinden tanır, REGISTER/şifre yok.
+ *                       Bu kanalda şifreli deneme yerine OPTIONS gönderilir; herhangi bir SIP yanıtı
+ *                       sunucuya erişildiğini gösterir (IP yetkisini panel sunucusundan doğrulamak mümkün değil).
+ *                       Kanal tek kez denenir, sonuç kanalın tüm hatlarına yazılır.
  *
  * Sonuç VoIPHesaplar_BaglantiDurum / _BaglantiMesaj / _BaglantiTarihi kolonlarına yazılır.
- * Durumlar: kuruldu | sifre_hatali | hesap_bloke | ulasilamadi | sunucu_yok | sifre_yok | hata
+ * Durumlar: kuruldu | erisildi (IP doğrulamalı) | sifre_hatali | hesap_bloke | ulasilamadi | sunucu_yok | sifre_yok | hata
  * hesap_bloke: sağlayıcı 401/403 gerekçesinde "block" yazıyor (ör. Sippy "401 Account is Blocked") —
  * şifre değil hat sağlayıcıda kapatılmış.
  * Şifre hiçbir çıktıya / mesaja yazılmaz.
@@ -24,8 +28,14 @@ require_once __DIR__ . '/../db.php';
 
 class SipBaglantiTesti
 {
+    /** Kanal ayarı IP doğrulamalı mı (SQL ifadesi; k = EntegrasyonKanallari). */
+    public const IP_DOGRULAMA_SQL = "CASE WHEN ISJSON(k.EntegrasyonKanallari_Ayarlar) = 1
+        AND JSON_VALUE(k.EntegrasyonKanallari_Ayarlar, '$.sip_dogrulama') = 'ip' THEN 1 ELSE 0 END";
+
     private $db;
     private int $zamanAsimi;
+    /** IP doğrulamalı kanalların bu nesnedeki test sonucu (kanal_id → sonuç); toplu testte kanal tek kez denenir. */
+    private array $ipSonuc = [];
 
     public function __construct($db, int $zamanAsimiSn = 4)
     {
@@ -37,14 +47,20 @@ class SipBaglantiTesti
     public function test(int $hesapId): array
     {
         $r = $this->db->fetchOne("
-            SELECT v.VoIPHesaplar_id, v.VoIPHesaplar_TelefonNo, v.VoIPHesaplar_SipSifre,
-                   k.EntegrasyonKanallari_Host, k.EntegrasyonKanallari_Port, k.EntegrasyonKanallari_Ayarlar
+            SELECT v.VoIPHesaplar_id, v.VoIPHesaplar_TelefonNo, v.VoIPHesaplar_SipSifre, v.VoIPHesaplar_Kanal_id,
+                   k.EntegrasyonKanallari_Host, k.EntegrasyonKanallari_Port, k.EntegrasyonKanallari_Ayarlar,
+                   " . self::IP_DOGRULAMA_SQL . " AS IpDogrulama
             FROM VoIPHesaplar v
             INNER JOIN EntegrasyonKanallari k ON k.EntegrasyonKanallari_id = v.VoIPHesaplar_Kanal_id
             WHERE v.VoIPHesaplar_id = ?", [$hesapId]);
         if (!$r) return ['durum' => 'hata', 'mesaj' => 'Hat bulunamadı'];
 
-        $sonuc = $this->calistir($r);
+        if ((int)$r['IpDogrulama'] === 1) {
+            $kanal = (int)$r['VoIPHesaplar_Kanal_id'];
+            $sonuc = $this->ipSonuc[$kanal] ??= $this->calistir($r, true);
+        } else {
+            $sonuc = $this->calistir($r);
+        }
         $this->db->execute("
             UPDATE VoIPHesaplar
                SET VoIPHesaplar_BaglantiDurum = ?, VoIPHesaplar_BaglantiMesaj = ?, VoIPHesaplar_BaglantiTarihi = GETDATE()
@@ -55,18 +71,18 @@ class SipBaglantiTesti
     }
 
     /**
-     * Toplu test (cron). Varsayılan: Durum=1, aktif hesap, şifresi kayıtlı, kanalı aktif hatlar.
+     * Toplu test (cron). Varsayılan: Durum=1, aktif hesap, şifresi kayıtlı (veya kanalı IP doğrulamalı), kanalı aktif hatlar.
      * $bekleMs: istekler arası bekleme (sağlayıcı art arda denemeyi saldırı saymasın).
      */
     public function tumunuTest(int $bekleMs = 1000, bool $blokeDahil = false, ?int $kanalId = null): array
     {
-        $w = ["v.Durum = 1", "k.Durum = 1", "ISNULL(v.VoIPHesaplar_SipSifre, '') <> ''"];
+        $w = ["v.Durum = 1", "k.Durum = 1", "(ISNULL(v.VoIPHesaplar_SipSifre, '') <> '' OR " . self::IP_DOGRULAMA_SQL . " = 1)"];
         $p = [];
         $w[] = $blokeDahil ? "v.VoIPHesaplar_HesapDurum IN ('aktif','bloke')" : "v.VoIPHesaplar_HesapDurum = 'aktif'";
         if ($kanalId) { $w[] = "v.VoIPHesaplar_Kanal_id = ?"; $p[] = $kanalId; }
 
         $hatlar = $this->db->fetchAll("
-            SELECT v.VoIPHesaplar_id, v.VoIPHesaplar_TelefonNo
+            SELECT v.VoIPHesaplar_id, v.VoIPHesaplar_TelefonNo, v.VoIPHesaplar_Kanal_id
             FROM VoIPHesaplar v
             INNER JOIN EntegrasyonKanallari k ON k.EntegrasyonKanallari_id = v.VoIPHesaplar_Kanal_id
             WHERE " . implode(' AND ', $w) . "
@@ -74,7 +90,9 @@ class SipBaglantiTesti
 
         $sayac = []; $satirlar = [];
         foreach ($hatlar as $i => $h) {
-            if ($i > 0 && $bekleMs > 0) usleep($bekleMs * 1000);
+            // IP doğrulamalı kanalın sonucu önbellekteyse istek gitmez, beklemeye gerek yok
+            $onbellekte = isset($this->ipSonuc[(int)$h['VoIPHesaplar_Kanal_id']]);
+            if ($i > 0 && $bekleMs > 0 && !$onbellekte) usleep($bekleMs * 1000);
             $s = $this->test((int)$h['VoIPHesaplar_id']);
             $sayac[$s['durum']] = ($sayac[$s['durum']] ?? 0) + 1;
             $satirlar[] = "{$h['VoIPHesaplar_TelefonNo']}: {$s['durum']} ({$s['mesaj']})";
@@ -84,13 +102,13 @@ class SipBaglantiTesti
 
     // ─── SIP ──────────────────────────────────────────────────────────────────
 
-    private function calistir(array $r): array
+    private function calistir(array $r, bool $ipDogrulama = false): array
     {
         $host = trim((string)$r['EntegrasyonKanallari_Host']);
         if ($host === '') return ['durum' => 'sunucu_yok', 'mesaj' => 'Kanalda SIP sunucusu tanımlı değil'];
 
         $sifre = trim(str_replace("\u{00A0}", '', (string)$r['VoIPHesaplar_SipSifre']));
-        if ($sifre === '') return ['durum' => 'sifre_yok', 'mesaj' => 'SIP şifresi kayıtlı değil'];
+        if ($sifre === '' && !$ipDogrulama) return ['durum' => 'sifre_yok', 'mesaj' => 'SIP şifresi kayıtlı değil'];
 
         $ayar      = json_decode((string)($r['EntegrasyonKanallari_Ayarlar'] ?? ''), true) ?: [];
         $tasima    = strtolower($ayar['sip_transport'] ?? 'udp');
@@ -119,6 +137,13 @@ class SipBaglantiTesti
                 'yerel' => $baglanti['yerel'], 'callId' => bin2hex(random_bytes(10)) . '@ornekyazilim-test',
                 'tag' => bin2hex(random_bytes(4)), 'contact' => 'baglantitest' . bin2hex(random_bytes(3)),
             ];
+
+            // IP doğrulama: kayıt yok; OPTIONS'a gelen herhangi bir nihai yanıt sunucuya erişildiğini gösterir
+            if ($ipDogrulama) {
+                [$y0, $k0, $ms0] = $this->istek($baglanti, $ctx, 1, '', 'OPTIONS');
+                if ($k0 === null) return ['durum' => 'ulasilamadi', 'mesaj' => "Sunucu cevap vermedi ({$this->zamanAsimi} sn)"];
+                return ['durum' => 'erisildi', 'mesaj' => 'IP doğrulama · OPTIONS ' . $this->ozet($y0, $k0, $ms0)];
+            }
 
             [$y1, $k1, $ms1] = $this->istek($baglanti, $ctx, 1, '');
             if ($k1 === null) return ['durum' => 'ulasilamadi', 'mesaj' => "Sunucu cevap vermedi ({$this->zamanAsimi} sn)"];
@@ -191,18 +216,19 @@ class SipBaglantiTesti
     }
 
     /** İstek gönderir; 1xx ara yanıtları atlayıp nihai yanıtı döner: [ham, kod, ms]. */
-    private function istek(array $b, array $c, int $cseq, string $yetki): array
+    private function istek(array $b, array $c, int $cseq, string $yetki, string $metot = 'REGISTER'): array
     {
         $via = strtoupper($c['tasima']);
-        $msj = "REGISTER sip:{$c['domain']} SIP/2.0\r\n"
+        $kayit = $metot === 'REGISTER';
+        $msj = "$metot sip:{$c['domain']} SIP/2.0\r\n"
              . "Via: SIP/2.0/$via {$c['yerel']};branch=z9hG4bK" . bin2hex(random_bytes(6)) . ";rport\r\n"
              . "Max-Forwards: 70\r\n"
              . "From: <sip:{$c['kullanici']}@{$c['domain']}>;tag={$c['tag']}\r\n"
-             . "To: <sip:{$c['kullanici']}@{$c['domain']}>\r\n"
+             . "To: <sip:" . ($kayit ? "{$c['kullanici']}@" : '') . "{$c['domain']}>\r\n"
              . "Call-ID: {$c['callId']}\r\n"
-             . "CSeq: $cseq REGISTER\r\n"
-             . "Contact: <sip:{$c['contact']}@{$c['yerel']};transport={$c['tasima']}>;expires=0\r\n"
-             . "Expires: 0\r\n"
+             . "CSeq: $cseq $metot\r\n"
+             . "Contact: <sip:{$c['contact']}@{$c['yerel']};transport={$c['tasima']}>" . ($kayit ? ";expires=0\r\nExpires: 0" : '') . "\r\n"
+             . ($kayit ? '' : "Accept: application/sdp\r\n")
              . ($yetki !== '' ? "$yetki\r\n" : '')
              . "User-Agent: OrnekYazilim-BaglantiTesti\r\n"
              . "Content-Length: 0\r\n\r\n";

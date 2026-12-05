@@ -5254,6 +5254,7 @@ function gorevVoipIslemler(array $params, $db): array
 /**
  * SIP bağlantı testi (voip_islemler / islem=baglanti): aktif, şifresi kayıtlı her hatta Expires: 0
  * REGISTER gönderip sonucu VoIPHesaplar_Baglanti* kolonlarına yazar (admin/includes/SipBaglantiTesti.php).
+ * IP doğrulamalı kanallarda (Ayarlar.sip_dogrulama = ip) kanal başına tek OPTIONS gider, sonuç tüm hatlara yazılır.
  * Sağlayıcı bilgisi hattın kanalından (Host/Port/Ayarlar) okunur. Mevcut kayıtları etkilemez.
  * Hatlar arasında 1 sn beklenir (sağlayıcı art arda denemeyi saldırı saymasın).
  * Şifre hatalı / ulaşılamayan hat varsa görev uyarı (durum 2) ile biter.
@@ -5266,11 +5267,11 @@ function gorevVoipBaglantiTesti(array $params, $db): array
         $s = (new SipBaglantiTesti($db))->tumunuTest(1000);
         foreach ($s['satirlar'] as $satir) echo "{$satir}\n";
 
-        $ad = ['kuruldu' => 'kuruldu', 'sifre_hatali' => 'şifre hatalı', 'hesap_bloke' => 'sağlayıcıda bloke', 'ulasilamadi' => 'ulaşılamadı',
+        $ad = ['kuruldu' => 'kuruldu', 'erisildi' => 'erişildi (IP)', 'sifre_hatali' => 'şifre hatalı', 'hesap_bloke' => 'sağlayıcıda bloke', 'ulasilamadi' => 'ulaşılamadı',
                'sunucu_yok' => 'sunucu yok', 'sifre_yok' => 'şifre yok', 'hata' => 'hata'];
         $parca = [];
         foreach ($s['sayac'] as $d => $adet) $parca[] = "{$adet} " . ($ad[$d] ?? $d);
-        $sorunlu = $s['toplam'] - ($s['sayac']['kuruldu'] ?? 0);
+        $sorunlu = $s['toplam'] - ($s['sayac']['kuruldu'] ?? 0) - ($s['sayac']['erisildi'] ?? 0);
         return ['durum' => $sorunlu > 0 ? 2 : 1,
                 'sonuc' => "Bağlantı testi: {$s['toplam']} hat" . ($parca ? ' · ' . implode(' · ', $parca) : ''),
                 'cikti' => ob_get_clean()];

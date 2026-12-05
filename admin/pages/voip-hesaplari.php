@@ -95,6 +95,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     header('Content-Type: application/json; charset=utf-8');
 
     $action = $_POST['action'] ?? '';
+    require_once __DIR__ . '/../includes/SipBaglantiTesti.php';
+    $ipDogrulamaSql = SipBaglantiTesti::IP_DOGRULAMA_SQL;   // kanal ayarı sip_dogrulama = ip
 
     try {
         switch ($action) {
@@ -124,7 +126,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $baglanti = $_POST['baglanti'] ?? '';
                 if ($baglanti === 'test_edilmedi') {
                     $where[] = "v.VoIPHesaplar_BaglantiDurum IS NULL";
-                } elseif (in_array($baglanti, ['kuruldu', 'sifre_hatali', 'hesap_bloke', 'ulasilamadi', 'sunucu_yok', 'sifre_yok', 'hata'], true)) {
+                } elseif (in_array($baglanti, ['kuruldu', 'erisildi', 'sifre_hatali', 'hesap_bloke', 'ulasilamadi', 'sunucu_yok', 'sifre_yok', 'hata'], true)) {
                     $where[]  = "v.VoIPHesaplar_BaglantiDurum = ?";
                     $params[] = $baglanti;
                 }
@@ -153,6 +155,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         v.VoIPHesaplar_HesapDurum,
                         v.Durum,
                         CASE WHEN ISNULL(v.VoIPHesaplar_SipSifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
+                        $ipDogrulamaSql AS IpDogrulama,
                         CONVERT(VARCHAR(19), v.GuncellemeTarihi, 120) as GuncellemeTarihi,
                         v.VoIPHesaplar_BaglantiDurum,
                         v.VoIPHesaplar_BaglantiMesaj,
@@ -199,7 +202,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // VoIP kanalları (modal) — hesabı olmayan kanallar da gelir
             case 'kanal_tum':
                 $liste = $db->fetchAll("
-                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_KanalAdi, e.Entegrasyonlar_Adi
+                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_KanalAdi, e.Entegrasyonlar_Adi,
+                           $ipDogrulamaSql AS IpDogrulama
                     FROM EntegrasyonKanallari k
                     INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
                     WHERE e.Entegrasyonlar_Tip = 'voip' AND k.Durum = 1 AND e.Durum = 1
@@ -211,7 +215,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // SIP bağlantı testi (Expires: 0 REGISTER — mevcut kayıtları etkilemez). Şifre istemciye dönmez.
             case 'baglanti_test': {
                 if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
-                require_once __DIR__ . '/../includes/SipBaglantiTesti.php';
                 $id = (int)($_POST['id'] ?? 0);
                 $s  = (new SipBaglantiTesti($db))->test($id);
                 echo json_encode(['success' => true, 'data' => $s]);
@@ -248,7 +251,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     echo json_encode(['success' => false, 'message' => 'Kanal ve 12 haneli numara (90XXXXXXXXXX) zorunludur.']); break;
                 }
                 $kanalOk = $db->fetchOne("
-                    SELECT k.EntegrasyonKanallari_id FROM EntegrasyonKanallari k
+                    SELECT k.EntegrasyonKanallari_id, $ipDogrulamaSql AS IpDogrulama FROM EntegrasyonKanallari k
                     INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
                     WHERE k.EntegrasyonKanallari_id = ? AND e.Entegrasyonlar_Tip = 'voip'", [$kanalId]);
                 if (!$kanalOk) { echo json_encode(['success' => false, 'message' => 'Geçersiz VoIP kanalı.']); break; }
@@ -265,7 +268,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'GuncelleyenKullanici'    => $user['kullanici_id'],
                     'GuncellemeTarihi'        => $now,
                 ];
-                // Şifre: boş gelirse dokunulmaz, "sil" işaretliyse temizlenir
+                // Şifre: boş gelirse dokunulmaz, "sil" işaretliyse temizlenir. IP doğrulamalı kanalda şifre yazılmaz.
+                if ((int)$kanalOk['IpDogrulama'] === 1 && !$sifreSil) $sifre = '';
                 if ($sifreSil)        $veri['VoIPHesaplar_SipSifre'] = null;
                 elseif ($sifre !== '') $veri['VoIPHesaplar_SipSifre'] = mb_substr($sifre, 0, 255);
 
@@ -598,7 +602,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <option value="pasif">Pasif</option>
                     </select>
                 </div>
-                <div class="mb-2">
+                <div class="alert alert-info py-2 small mb-2 d-none" id="h_ip_not">
+                    <i class="bi bi-hdd-network"></i> Bu kanal <strong>IP ile doğrulanır</strong>: operatör santrali IP adresinden tanır, SIP şifresi gerekmez.
+                </div>
+                <div class="mb-2" id="h_sifre_kutu">
                     <label class="form-label">SIP Şifre <span class="badge text-bg-success d-none" id="h_sifre_var"><i class="bi bi-lock"></i> kayıtlı</span></label>
                     <input type="password" class="form-control" id="h_sifre" autocomplete="new-password" placeholder="Değiştirmek için yazın">
                     <div class="form-text">Kayıtlı şifre gösterilmez. Boş bırakılırsa değişmez.</div>
@@ -801,8 +808,9 @@ function hesapListele() {
                 <td><small>${htmlEncode(v.VoIPHesaplar_Aciklama || '-')}</small></td>
                 <td>${birimBadges(v.Birimler)}</td>
                 <td>${durumBadge(v.VoIPHesaplar_HesapDurum)}</td>
-                <td>${parseInt(v.SifreVar) ? '<span class="text-success" title="Kayıtlı"><i class="bi bi-lock-fill"></i></span>' : '<span class="text-muted">-</span>'}</td>
-                <td id="bag-${parseInt(v.VoIPHesaplar_id)}" data-order="${htmlEncode(v.VoIPHesaplar_BaglantiDurum || 'zz')}">${baglantiCell(v.VoIPHesaplar_id, v.VoIPHesaplar_BaglantiDurum, v.VoIPHesaplar_BaglantiMesaj, v.BaglantiTarihi, parseInt(v.SifreVar) === 1)}</td>
+                <td>${parseInt(v.IpDogrulama) ? '<span class="badge text-bg-info" title="IP ile doğrulanır, şifre gerekmez"><i class="bi bi-hdd-network"></i> IP</span>'
+                     : (parseInt(v.SifreVar) ? '<span class="text-success" title="Kayıtlı"><i class="bi bi-lock-fill"></i></span>' : '<span class="text-muted">-</span>')}</td>
+                <td id="bag-${parseInt(v.VoIPHesaplar_id)}" data-order="${htmlEncode(v.VoIPHesaplar_BaglantiDurum || 'zz')}">${baglantiCell(v.VoIPHesaplar_id, v.VoIPHesaplar_BaglantiDurum, v.VoIPHesaplar_BaglantiMesaj, v.BaglantiTarihi, parseInt(v.SifreVar) === 1 || parseInt(v.IpDogrulama) === 1)}</td>
                 <td><small>${v.GuncellemeTarihi || '-'}</small></td>
                 <td class="text-end">${islemlerCell(v)}</td>
             </tr>`);
@@ -837,6 +845,7 @@ function islemlerCell(v) {
 // Bağlantı durumu rozetleri (durum kodu → görünüm)
 const BAGLANTI_DURUM = {
     kuruldu      : { etiket: 'Bağlantı Kuruldu',     renk: 'success',   ikon: 'bi-check-circle' },
+    erisildi     : { etiket: 'Sunucuya Erişildi (IP)', renk: 'success', ikon: 'bi-hdd-network' },
     sifre_hatali : { etiket: 'Şifre Hatalı',         renk: 'danger',    ikon: 'bi-key' },
     hesap_bloke  : { etiket: 'Sağlayıcıda Bloke',    renk: 'danger',    ikon: 'bi-slash-circle' },
     ulasilamadi  : { etiket: 'Bağlantı Kurulamadı',  renk: 'warning',   ikon: 'bi-wifi-off' },
@@ -867,7 +876,7 @@ function baglantiTest(id, btn) {
         $td.html(baglantiCell(id, s.durum, s.mesaj, s.tarih, true)).attr('data-order', s.durum);
         const d = BAGLANTI_DURUM[s.durum] || { etiket: s.durum, renk: 'warning' };
         Swal.fire({ toast: true, position: 'top-end', timer: 3500, showConfirmButton: false,
-                    icon: s.durum === 'kuruldu' ? 'success' : (['sifre_hatali', 'hesap_bloke'].includes(s.durum) ? 'error' : 'warning'),
+                    icon: ['kuruldu', 'erisildi'].includes(s.durum) ? 'success' : (['sifre_hatali', 'hesap_bloke'].includes(s.durum) ? 'error' : 'warning'),
                     title: d.etiket, text: s.mesaj });
     }).fail(function () {
         Swal.fire('Hata', 'Test isteği başarısız.', 'error');
@@ -885,6 +894,8 @@ function kanalModalKur(seciliId, sonra) {
         });
         $sel.val(seciliId ? String(seciliId) : (kanalTum.length === 1 ? String(kanalTum[0].EntegrasyonKanallari_id) : ''));
         $sel.select2({ theme: 'bootstrap-5', width: '100%', placeholder: '— Kanal seçin —', dropdownParent: $('#hesapModal') });
+        $sel.off('change.ip').on('change.ip', sifreAlaniGuncelle);
+        sifreAlaniGuncelle();
         sonra();
     };
     if (kanalTum) return kur();
@@ -892,6 +903,15 @@ function kanalModalKur(seciliId, sonra) {
         kanalTum = (r && r.success) ? r.data : [];
         kur();
     });
+}
+
+// IP doğrulamalı kanalda şifre alanı gizlenir (kayıtlı şifre varsa "sil" seçeneği görünür kalır)
+function sifreAlaniGuncelle() {
+    const k  = (kanalTum || []).find(x => String(x.EntegrasyonKanallari_id) === String($('#h_kanal').val()));
+    const ip = !!k && parseInt(k.IpDogrulama) === 1;
+    $('#h_ip_not').toggleClass('d-none', !ip);
+    $('#h_sifre_kutu').toggleClass('d-none', ip);
+    if (ip) $('#h_sifre').val('');
 }
 
 function hesapAc(id) {
