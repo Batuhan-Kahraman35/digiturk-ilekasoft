@@ -5659,17 +5659,20 @@ function gorevMetaKisitlamaIzle(array $params, $db): array
         }
         $L("Hesaplar: $hSay kontrol edildi, $hHata okunamadı.");
 
-        // 2) Facebook sayfaları (sayfa token'ı olanlar). Yalnız Graph error nesnesi sorun sayılır; ağ hatası atlanır.
+        // 2) Facebook sayfaları. Sayfa token'ı yoksa System User token'ı kullanılır (portföye eklenip
+        //    yalnız sistem kullanıcısına atanan sayfalar). Yalnız Graph error nesnesi sorun sayılır; ağ hatası atlanır.
         $sayfalar = $db->fetchAll("
             SELECT ReklamFacebookSayfalari_id AS id, ReklamFacebookSayfalari_SayfaAdi AS ad, ReklamFacebookSayfalari_SayfaID AS ext,
                    ReklamFacebookSayfalari_Token AS token
             FROM ReklamFacebookSayfalari
-            WHERE Durum = 1 AND ISNULL(ReklamFacebookSayfalari_Token, '') <> ''
+            WHERE Durum = 1
               AND ReklamFacebookSayfalari_SayfaID <> '' AND ReklamFacebookSayfalari_SayfaID NOT LIKE '%[^0-9]%'
         ");
         $sSay = 0;
         foreach ($sayfalar as $s) {
-            $r = $graph($s['ext'], ['fields' => 'id,name,is_published'], (string)$s['token']);
+            $sToken = trim((string)$s['token']) ?: (string)$kanal['Token'];
+            if ($sToken === '') { $L("? {$s['ad']}: token yok, atlandı"); continue; }
+            $r = $graph($s['ext'], ['fields' => 'id,name,is_published'], $sToken);
             if (!$r['ok'] && !$r['hata']) { $L("? {$s['ad']}: ağ hatası, atlandı"); continue; }
             $sSay++;
             if ($r['hata']) {
