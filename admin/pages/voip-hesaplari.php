@@ -212,6 +212,124 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $liste]);
                 break;
 
+            // ── Operatörler (VoIP kanalları) — portal şifresi istemciye dönmez ──
+            case 'operator_listele':
+                $liste = $db->fetchAll("
+                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_KanalAdi, e.Entegrasyonlar_Adi,
+                           k.EntegrasyonKanallari_Host, k.EntegrasyonKanallari_Port,
+                           k.EntegrasyonKanallari_Kullanici, k.EntegrasyonKanallari_Instance, k.Durum,
+                           CASE WHEN ISNULL(k.EntegrasyonKanallari_Sifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
+                           $ipDogrulamaSql AS IpDogrulama,
+                           (SELECT COUNT(*) FROM VoIPHesaplar v WHERE v.VoIPHesaplar_Kanal_id = k.EntegrasyonKanallari_id) AS HatSayisi,
+                           (SELECT COUNT(*) FROM VoIPHesaplar v WHERE v.VoIPHesaplar_Kanal_id = k.EntegrasyonKanallari_id AND v.VoIPHesaplar_HesapDurum = 'aktif') AS AktifHat,
+                           CONVERT(VARCHAR(16), ISNULL(k.GuncellemeTarihi, k.OlusturmaTarihi), 120) AS GuncellemeTarihi
+                    FROM EntegrasyonKanallari k
+                    INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
+                    WHERE e.Entegrasyonlar_Tip = 'voip'
+                    ORDER BY e.Entegrasyonlar_Adi, k.EntegrasyonKanallari_KanalAdi
+                ");
+                echo json_encode(['success' => true, 'data' => $liste]);
+                break;
+
+            case 'operator_firma_select':
+                $liste = $db->fetchAll("SELECT Entegrasyonlar_id, Entegrasyonlar_Adi FROM Entegrasyonlar WHERE Entegrasyonlar_Tip = 'voip' AND Durum = 1 ORDER BY Entegrasyonlar_Adi");
+                echo json_encode(['success' => true, 'data' => $liste]);
+                break;
+
+            case 'operator_get': {
+                if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
+                $row = $db->fetchOne("
+                    SELECT k.EntegrasyonKanallari_id, k.EntegrasyonKanallari_Entegrasyon_id, k.EntegrasyonKanallari_KanalAdi,
+                           k.EntegrasyonKanallari_Host, k.EntegrasyonKanallari_Port, k.EntegrasyonKanallari_Kullanici,
+                           k.EntegrasyonKanallari_Instance, k.Durum,
+                           CASE WHEN ISNULL(k.EntegrasyonKanallari_Sifre, '') <> '' THEN 1 ELSE 0 END AS SifreVar,
+                           $ipDogrulamaSql AS IpDogrulama
+                    FROM EntegrasyonKanallari k
+                    INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
+                    WHERE k.EntegrasyonKanallari_id = ? AND e.Entegrasyonlar_Tip = 'voip'", [(int)($_POST['id'] ?? 0)]);
+                echo json_encode($row ? ['success' => true, 'data' => $row] : ['success' => false, 'message' => 'Operatör kanalı bulunamadı.']);
+                break;
+            }
+
+            case 'operator_kaydet': {
+                if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
+                $id       = (int)($_POST['id'] ?? 0);
+                $firma    = trim((string)($_POST['firma'] ?? ''));          // mevcut id veya "yeni:<ad>"
+                $kanalAdi = trim((string)($_POST['kanal_adi'] ?? ''));
+                $host     = trim((string)($_POST['host'] ?? ''));
+                $port     = (int)($_POST['port'] ?? 0);
+                $dogrulama = ($_POST['dogrulama'] ?? '') === 'ip' ? 'ip' : 'sifre';
+                $kullanici = trim((string)($_POST['kullanici'] ?? ''));
+                $instance  = trim((string)($_POST['instance'] ?? ''));
+                $sifre     = (string)($_POST['sifre'] ?? '');
+                $sifreSil  = ($_POST['sifre_sil'] ?? '') === '1';
+                $durum     = ($_POST['durum'] ?? '') === '1' ? 1 : 0;
+
+                if ($firma === '' || $kanalAdi === '' || $host === '') {
+                    echo json_encode(['success' => false, 'message' => 'Operatör, kanal adı ve SIP sunucusu zorunludur.']); break;
+                }
+                if ($port < 1 || $port > 65535) $port = 5060;
+
+                $now = date('Y-m-d H:i:s');
+                try {
+                    // Operatör firması: mevcut voip entegrasyonu veya aynı adla yeni kayıt (tekrar denemede adla bulunur)
+                    if (str_starts_with($firma, 'yeni:')) {
+                        $firmaAdi = mb_substr(trim(substr($firma, 5)), 0, 100);
+                        $varOlan  = $db->fetchOne("SELECT Entegrasyonlar_id FROM Entegrasyonlar WHERE Entegrasyonlar_Tip = 'voip' AND Entegrasyonlar_Adi = ?", [$firmaAdi]);
+                        $entId    = $varOlan ? (int)$varOlan['Entegrasyonlar_id'] : (int)$db->insert('Entegrasyonlar', [
+                            'Entegrasyonlar_Adi' => $firmaAdi, 'Entegrasyonlar_Tip' => 'voip',
+                            'OlusturanKullanici' => $user['kullanici_id'], 'OlusturmaTarihi' => $now, 'Durum' => 1,
+                        ]);
+                    } else {
+                        $ent   = $db->fetchOne("SELECT Entegrasyonlar_id FROM Entegrasyonlar WHERE Entegrasyonlar_id = ? AND Entegrasyonlar_Tip = 'voip'", [(int)$firma]);
+                        $entId = $ent ? (int)$ent['Entegrasyonlar_id'] : 0;
+                    }
+                    if (!$entId) throw new Exception('Geçersiz operatör.');
+
+                    // Ayarlar JSON'undaki diğer anahtarlar korunur; yalnız sip_dogrulama yazılır/silinir
+                    $ayarlar = [];
+                    if ($id) {
+                        $mevcut = $db->fetchOne("
+                            SELECT k.EntegrasyonKanallari_Ayarlar FROM EntegrasyonKanallari k
+                            INNER JOIN Entegrasyonlar e ON k.EntegrasyonKanallari_Entegrasyon_id = e.Entegrasyonlar_id
+                            WHERE k.EntegrasyonKanallari_id = ? AND e.Entegrasyonlar_Tip = 'voip'", [$id]);
+                        if (!$mevcut) throw new Exception('Operatör kanalı bulunamadı.');
+                        $ayarlar = json_decode((string)$mevcut['EntegrasyonKanallari_Ayarlar'], true) ?: [];
+                    }
+                    if ($dogrulama === 'ip') $ayarlar['sip_dogrulama'] = 'ip';
+                    else unset($ayarlar['sip_dogrulama']);
+
+                    $veri = [
+                        'EntegrasyonKanallari_Entegrasyon_id' => $entId,
+                        'EntegrasyonKanallari_KanalAdi'       => mb_substr($kanalAdi, 0, 100),
+                        'EntegrasyonKanallari_Host'           => mb_substr($host, 0, 200),
+                        'EntegrasyonKanallari_Port'           => $port,
+                        'EntegrasyonKanallari_Kullanici'      => $kullanici !== '' ? mb_substr($kullanici, 0, 200) : null,
+                        'EntegrasyonKanallari_Instance'       => $instance !== '' ? mb_substr($instance, 0, 200) : null,
+                        'EntegrasyonKanallari_Ayarlar'        => $ayarlar ? json_encode($ayarlar, JSON_UNESCAPED_UNICODE) : null,
+                        'Durum'                               => $durum,
+                        'GuncelleyenKullanici'                => $user['kullanici_id'],
+                        'GuncellemeTarihi'                    => $now,
+                    ];
+                    // Portal şifresi: boş gelirse dokunulmaz, "sil" işaretliyse temizlenir
+                    if ($sifreSil)         $veri['EntegrasyonKanallari_Sifre'] = null;
+                    elseif ($sifre !== '') $veri['EntegrasyonKanallari_Sifre'] = mb_substr($sifre, 0, 500);
+
+                    if ($id) {
+                        $db->update('EntegrasyonKanallari', $veri, ['EntegrasyonKanallari_id' => $id]);
+                        $mesaj = 'Operatör kanalı güncellendi.';
+                    } else {
+                        $veri += ['OlusturanKullanici' => $user['kullanici_id'], 'OlusturmaTarihi' => $now];
+                        $db->insert('EntegrasyonKanallari', $veri);
+                        $mesaj = 'Operatör kanalı eklendi.';
+                    }
+                } catch (Throwable $e) {
+                    echo json_encode(['success' => false, 'message' => $e->getMessage()]); break;
+                }
+                echo json_encode(['success' => true, 'message' => $mesaj]);
+                break;
+            }
+
             // SIP bağlantı testi (Expires: 0 REGISTER — mevcut kayıtları etkilemez). Şifre istemciye dönmez.
             case 'baglanti_test': {
                 if (!$permissions['can_edit']) { echo json_encode(['success' => false, 'message' => 'Yetkiniz yok.']); break; }
@@ -480,6 +598,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
 
+                <ul class="nav nav-tabs mb-3" role="tablist">
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabHatlar" type="button" role="tab"><i class="bi bi-telephone"></i> Hatlar</button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" id="tabOperatorBtn" data-bs-toggle="tab" data-bs-target="#tabOperatorler" type="button" role="tab"><i class="bi bi-broadcast-pin"></i> Operatörler</button>
+                    </li>
+                </ul>
+
+                <div class="tab-content">
+                <div class="tab-pane fade show active" id="tabHatlar" role="tabpanel">
+
                 <!-- Filtre -->
                 <div class="card card-primary card-outline mb-3">
                     <div class="card-header">
@@ -563,6 +693,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
 
+                </div><!-- /tabHatlar -->
+
+                <div class="tab-pane fade" id="tabOperatorler" role="tabpanel">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3 class="card-title">Operatör Kanalları</h3>
+                            <div class="card-tools">
+                                <?php if ($permissions['can_edit']): ?>
+                                <button class="btn btn-primary btn-sm" onclick="operatorAc(0)"><i class="bi bi-plus-circle"></i> Yeni Operatör</button>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <table id="tblOperatorler" class="table table-bordered table-striped table-hover w-100">
+                                <thead>
+                                    <tr>
+                                        <th>Operatör</th>
+                                        <th>Kanal</th>
+                                        <th>SIP Sunucu</th>
+                                        <th>Doğrulama</th>
+                                        <th>Portal Hesabı</th>
+                                        <th>Hat</th>
+                                        <th>Durum</th>
+                                        <th>Son Güncelleme</th>
+                                        <th class="text-end" style="width:70px">İşlem</th>
+                                    </tr>
+                                </thead>
+                                <tbody></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div><!-- /tabOperatorler -->
+                </div><!-- /tab-content -->
+
             </div>
         </div>
     </main>
@@ -618,6 +782,81 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> Vazgeç</button>
                 <button type="button" class="btn btn-primary" id="btnHesapKaydet"><i class="bi bi-check-circle"></i> Kaydet</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Operatör Ekle / Düzenle Modal -->
+<div class="modal fade" id="operatorModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-primary text-white">
+                <h5 class="modal-title" id="operatorModalBaslik"><i class="bi bi-broadcast-pin"></i> Yeni Operatör</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="o_id" value="0">
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label">Operatör <span class="text-danger">*</span></label>
+                        <select class="form-select" id="o_firma"><option value=""></option></select>
+                        <div class="form-text">Listede yoksa adını yazıp Enter'a basın.</div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">Kanal Adı <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="o_kanal_adi" maxlength="100" placeholder="ör. ornek253">
+                    </div>
+                    <div class="col-md-8">
+                        <label class="form-label">SIP Sunucu <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="o_host" maxlength="200" placeholder="sip.operator.com.tr veya IP">
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">Port</label>
+                        <input type="number" class="form-control" id="o_port" min="1" max="65535" placeholder="5060">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">SIP Doğrulama</label>
+                        <select class="form-select" id="o_dogrulama">
+                            <option value="sifre">Kullanıcı / Şifre (REGISTER)</option>
+                            <option value="ip">IP ile (şifresiz)</option>
+                        </select>
+                        <div class="form-text">IP seçilirse bu kanaldaki hatlara SIP şifresi girilmez.</div>
+                    </div>
+                    <div class="col-md-6 d-flex align-items-end">
+                        <div class="form-check form-switch mb-2">
+                            <input class="form-check-input" type="checkbox" role="switch" id="o_durum" name="o_durum" value="1">
+                            <label class="form-check-label" for="o_durum">Aktif</label>
+                        </div>
+                    </div>
+                </div>
+                <hr>
+                <h6 class="text-muted"><i class="bi bi-person-badge"></i> Operatör Portal Hesabı <small class="fw-normal">(bakiye / harcama çekimi için, opsiyonel)</small></h6>
+                <div class="row g-3">
+                    <div class="col-md-4">
+                        <label class="form-label">Portal Kullanıcı</label>
+                        <input type="text" class="form-control" id="o_kullanici" maxlength="200" autocomplete="off">
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">Portal Hesap Yolu</label>
+                        <input type="text" class="form-control" id="o_instance" maxlength="200" placeholder="ör. c51">
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">Portal Şifre <span class="badge text-bg-success d-none" id="o_sifre_var"><i class="bi bi-lock"></i> kayıtlı</span></label>
+                        <input type="password" class="form-control" id="o_sifre" autocomplete="new-password" placeholder="Değiştirmek için yazın">
+                        <div class="form-text">Kayıtlı şifre gösterilmez. Boş bırakılırsa değişmez.</div>
+                    </div>
+                    <div class="col-12 d-none" id="o_sifre_sil_kutu">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" role="switch" id="o_sifre_sil" name="o_sifre_sil" value="1">
+                            <label class="form-check-label" for="o_sifre_sil">Kayıtlı portal şifresini sil</label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> Vazgeç</button>
+                <button type="button" class="btn btn-primary" id="btnOperatorKaydet"><i class="bi bi-check-circle"></i> Kaydet</button>
             </div>
         </div>
     </div>
@@ -718,8 +957,9 @@ const pageUrl = '<?= $_SERVER['PHP_SELF'] ?>';
 const canEdit = <?= $permissions['can_edit'] ? 'true' : 'false' ?>;
 let dtHesaplar;
 let birimListesi = [];
-let teslimModal, iadeModal, hesapModal;
+let teslimModal, iadeModal, hesapModal, operatorModal;
 let kanalTum = null;
+let dtOperatorler = null;
 
 $(document).ready(function () {
     $('.select2-basic').select2({ theme: 'bootstrap-5', width: '100%' });
@@ -730,6 +970,14 @@ $(document).ready(function () {
     $('#btnIadeKaydet').on('click', iadeKaydet);
     $('#btnHesapKaydet').on('click', hesapKaydet);
     $('#h_durum').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#hesapModal') });
+    operatorModal = new bootstrap.Modal(document.getElementById('operatorModal'));
+    $('#btnOperatorKaydet').on('click', operatorKaydet);
+    $('#o_dogrulama').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#operatorModal') });
+    // Operatörler sekmesi ilk açılışta yüklenir
+    $('#tabOperatorBtn').on('shown.bs.tab', function () {
+        if (!dtOperatorler) operatorListele();
+        else dtOperatorler.columns.adjust();
+    });
 
     const $fb = $('#f_baglanti');
     Object.keys(BAGLANTI_DURUM).forEach(function (k) {
@@ -960,6 +1208,129 @@ function hesapKaydet() {
         hesapModal.hide();
         Swal.fire('Başarılı', r.message, 'success');
         statsYukle();
+        kanalSelectDoldur();
+        hesapListele();
+    }).fail(function () {
+        Swal.fire('Hata', 'Sunucuya bağlanılamadı.', 'error');
+    }).always(function () {
+        $btn.prop('disabled', false);
+    });
+}
+
+// ===== Operatörler =====
+function operatorListele() {
+    $.post(pageUrl, { action: 'operator_listele' }, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        if (dtOperatorler) dtOperatorler.destroy();
+        const $tbody = $('#tblOperatorler tbody').empty();
+        r.data.forEach(function (k) {
+            const id  = parseInt(k.EntegrasyonKanallari_id);
+            const ip  = parseInt(k.IpDogrulama) === 1;
+            const portal = k.EntegrasyonKanallari_Kullanici
+                ? `${htmlEncode(k.EntegrasyonKanallari_Kullanici)}${k.EntegrasyonKanallari_Instance ? ' <small class="text-muted">/ ' + htmlEncode(k.EntegrasyonKanallari_Instance) + '</small>' : ''}`
+                  + (parseInt(k.SifreVar) ? ' <i class="bi bi-lock-fill text-success" title="Şifre kayıtlı"></i>' : '')
+                : '<span class="text-muted">-</span>';
+            $tbody.append(`<tr>
+                <td><strong>${htmlEncode(k.Entegrasyonlar_Adi)}</strong></td>
+                <td>${htmlEncode(k.EntegrasyonKanallari_KanalAdi)}</td>
+                <td><code>${htmlEncode(k.EntegrasyonKanallari_Host || '-')}${k.EntegrasyonKanallari_Port ? ':' + parseInt(k.EntegrasyonKanallari_Port) : ''}</code></td>
+                <td>${ip ? '<span class="badge text-bg-info"><i class="bi bi-hdd-network"></i> IP</span>' : '<span class="badge text-bg-secondary"><i class="bi bi-key"></i> Şifre</span>'}</td>
+                <td>${portal}</td>
+                <td data-order="${parseInt(k.HatSayisi)}">${parseInt(k.AktifHat)} <small class="text-muted">/ ${parseInt(k.HatSayisi)}</small></td>
+                <td>${parseInt(k.Durum) ? '<span class="badge badge-aktif">Aktif</span>' : '<span class="badge badge-pasif">Pasif</span>'}</td>
+                <td><small>${htmlEncode(k.GuncellemeTarihi || '-')}</small></td>
+                <td class="text-end">${canEdit ? `<button class="btn btn-sm btn-outline-primary" title="Düzenle" onclick="operatorAc(${id})"><i class="bi bi-pencil"></i></button>` : '-'}</td>
+            </tr>`);
+        });
+        dtOperatorler = $('#tblOperatorler').DataTable({
+            language  : { url: 'https://cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
+            order     : [[0, 'asc'], [1, 'asc']],
+            pageLength: 25,
+            columnDefs: [{ targets: -1, orderable: false }],
+        });
+    });
+}
+
+// Operatör firması: mevcut voip entegrasyonları + yazılan yeni ad ("yeni:<ad>")
+function operatorFirmaKur(seciliId, sonra) {
+    $.post(pageUrl, { action: 'operator_firma_select' }, function (r) {
+        const $sel = $('#o_firma');
+        if ($sel.hasClass('select2-hidden-accessible')) $sel.select2('destroy');
+        $sel.find('option:not(:first)').remove();
+        ((r && r.success) ? r.data : []).forEach(function (e) {
+            $sel.append(`<option value="${parseInt(e.Entegrasyonlar_id)}">${htmlEncode(e.Entegrasyonlar_Adi)}</option>`);
+        });
+        $sel.val(seciliId ? String(seciliId) : '');
+        $sel.select2({
+            theme: 'bootstrap-5', width: '100%', placeholder: '— Operatör seçin veya yazın —',
+            dropdownParent: $('#operatorModal'), tags: true,
+            createTag: function (p) {
+                const t = $.trim(p.term);
+                return t ? { id: 'yeni:' + t, text: t + ' (yeni)', newTag: true } : null;
+            },
+        });
+        sonra();
+    });
+}
+
+function operatorAc(id) {
+    $('#o_id').val(id);
+    $('#o_sifre').val('');
+    $('#o_sifre_sil').prop('checked', false);
+    if (!id) {
+        $('#operatorModalBaslik').html('<i class="bi bi-broadcast-pin"></i> Yeni Operatör');
+        $('#o_kanal_adi, #o_host, #o_kullanici, #o_instance').val('');
+        $('#o_port').val('5060');
+        $('#o_dogrulama').val('sifre').trigger('change');
+        $('#o_durum').prop('checked', true);
+        $('#o_sifre_var, #o_sifre_sil_kutu').addClass('d-none');
+        operatorFirmaKur(0, () => operatorModal.show());
+        return;
+    }
+    $.post(pageUrl, { action: 'operator_get', id: id }, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        const d = r.data;
+        $('#operatorModalBaslik').html('<i class="bi bi-pencil"></i> Operatör Düzenle');
+        $('#o_kanal_adi').val(d.EntegrasyonKanallari_KanalAdi || '');
+        $('#o_host').val(d.EntegrasyonKanallari_Host || '');
+        $('#o_port').val(d.EntegrasyonKanallari_Port || '5060');
+        $('#o_kullanici').val(d.EntegrasyonKanallari_Kullanici || '');
+        $('#o_instance').val(d.EntegrasyonKanallari_Instance || '');
+        $('#o_dogrulama').val(parseInt(d.IpDogrulama) === 1 ? 'ip' : 'sifre').trigger('change');
+        $('#o_durum').prop('checked', parseInt(d.Durum) === 1);
+        const sifreVar = parseInt(d.SifreVar) === 1;
+        $('#o_sifre_var, #o_sifre_sil_kutu').toggleClass('d-none', !sifreVar);
+        operatorFirmaKur(d.EntegrasyonKanallari_Entegrasyon_id, () => operatorModal.show());
+    });
+}
+
+function operatorKaydet() {
+    const veri = {
+        action    : 'operator_kaydet',
+        id        : $('#o_id').val(),
+        firma     : $('#o_firma').val(),
+        kanal_adi : $.trim($('#o_kanal_adi').val()),
+        host      : $.trim($('#o_host').val()),
+        port      : $('#o_port').val(),
+        dogrulama : $('#o_dogrulama').val(),
+        kullanici : $('#o_kullanici').val(),
+        instance  : $('#o_instance').val(),
+        sifre     : $('#o_sifre').val(),
+        sifre_sil : $('#o_sifre_sil').is(':checked') ? '1' : '0',
+        durum     : $('#o_durum').is(':checked') ? '1' : '0',
+    };
+    if (!veri.firma)     { Swal.fire('Uyarı', 'Lütfen operatör seçin.', 'warning'); return; }
+    if (!veri.kanal_adi) { Swal.fire('Uyarı', 'Lütfen kanal adı girin.', 'warning'); return; }
+    if (!veri.host)      { Swal.fire('Uyarı', 'Lütfen SIP sunucusunu girin.', 'warning'); return; }
+
+    const $btn = $('#btnOperatorKaydet').prop('disabled', true);
+    $.post(pageUrl, veri, function (r) {
+        if (!r.success) { Swal.fire('Hata', r.message, 'error'); return; }
+        $('#o_sifre').val('');
+        operatorModal.hide();
+        Swal.fire('Başarılı', r.message, 'success');
+        kanalTum = null;   // hat modalı kanal listesini yeniden çeksin
+        operatorListele();
         kanalSelectDoldur();
         hesapListele();
     }).fail(function () {
