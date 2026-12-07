@@ -5499,6 +5499,8 @@ function gorevMetaMesajSenkron(array $params, $db): array
  *  - Açık olayın Meta kodu değişti          → harekete yazılır, kod güncellenir
  *  - Hesap/sayfa tekrar erişilebilir        → açık OTOMATİK olay ilk kapanış durumuna çekilir
  *                                             (elle açılan olaya yalnız hareket yazılır)
+ *  - Hesaba erişim izni yok (Graph yetki hatası) → olay açılır (kod GRAPH #...)
+ * Pasif kayıtlı hesap, açık olayı varsa kontrol edilmeye devam eder (olay açık kalmasın).
  * params: alicilar (virgülle e-posta; boşsa site ayarı admin_email), mail_kanal (e-posta kanal id),
  *         tum_hesaplar (1 = pasif kayıtlı hesaplar da), dry (1 = DB/mail yok)
  */
@@ -5563,6 +5565,7 @@ function gorevMetaKisitlamaIzle(array $params, $db): array
         $dKapali = (int)($db->fetchOne("SELECT TOP 1 tanim_MetaOlayDurumlari_id AS id FROM tanim_MetaOlayDurumlari WHERE Durum = 1 AND tanim_MetaOlayDurumlari_Kapanis = 1 ORDER BY tanim_MetaOlayDurumlari_Sira")['id'] ?? 0);
         $otAski  = (int)($db->fetchOne("SELECT TOP 1 tanim_MetaOlayTurleri_id AS id FROM tanim_MetaOlayTurleri WHERE Durum = 1 ORDER BY tanim_MetaOlayTurleri_Sira")['id'] ?? 0);
         $otOdeme = (int)($db->fetchOne("SELECT TOP 1 tanim_MetaOlayTurleri_id AS id FROM tanim_MetaOlayTurleri WHERE Durum = 1 AND tanim_MetaOlayTurleri_Adi LIKE N'%Ödeme%' ORDER BY tanim_MetaOlayTurleri_Sira")['id'] ?? $otAski);
+        $otErisim = (int)($db->fetchOne("SELECT TOP 1 tanim_MetaOlayTurleri_id AS id FROM tanim_MetaOlayTurleri WHERE Durum = 1 AND tanim_MetaOlayTurleri_Adi LIKE N'%Erişim%' ORDER BY tanim_MetaOlayTurleri_Sira")['id'] ?? $otAski);
         if (!$vtHesap || !$vtSayfa || !$dYeni || !$dKapali || !$otAski) throw new RuntimeException('Meta kısıtlama tanım tabloları eksik.');
 
         $simdi = date('Y-m-d H:i:s');
@@ -5643,11 +5646,25 @@ function gorevMetaKisitlamaIzle(array $params, $db): array
         $hesaplar = $db->fetchAll("
             SELECT ReklamHesaplari_id AS id, ReklamHesaplari_HesapAdi AS ad, ReklamHesaplari_HesapID AS ext
             FROM ReklamHesaplari
-            WHERE ReklamHesaplari_HesapID LIKE 'act[_]%'" . ($tumHesaplar ? '' : ' AND Durum = 1'));
+            WHERE ReklamHesaplari_HesapID LIKE 'act[_]%'" . ($tumHesaplar ? '' : "
+              AND (Durum = 1 OR EXISTS (
+                    SELECT 1 FROM MetaKisitlamaOlaylari o
+                    INNER JOIN tanim_MetaOlayDurumlari d ON d.tanim_MetaOlayDurumlari_id = o.MetaKisitlamaOlaylari_OlayDurumu_id
+                    WHERE o.MetaKisitlamaOlaylari_ReklamHesap_id = ReklamHesaplari_id
+                      AND o.Durum = 1 AND d.tanim_MetaOlayDurumlari_Kapanis = 0))"));
         $hSay = 0; $hHata = 0;
         foreach ($hesaplar as $h) {
             $r = $graph($h['ext'], ['fields' => 'id,name,account_status,disable_reason'], (string)$kanal['Token']);
-            if (!$r['ok']) { $hHata++; $L("? {$h['ad']}: okunamadı " . ($r['hata'] ?? $r['ag'] ?? '')); continue; }
+            if (!$r['ok']) {
+                $hHata++; $L("? {$h['ad']}: okunamadı " . ($r['hata'] ?? $r['ag'] ?? ''));
+                // Yalnız yetki hatası olay açar; geçici hata (limit, Meta arızası, ağ) sonraki turda düzelir
+                $hk = (int)($r['data']['error']['code'] ?? 0);
+                if ($hk === 10 || $hk === 190 || ($hk >= 200 && $hk <= 299)) {
+                    $isle('MetaKisitlamaOlaylari_ReklamHesap_id', $vtHesap, (int)$h['id'], $h['ad'] . " ({$h['ext']})", true,
+                        'GRAPH ' . strtok($r['hata'], ' '), 'Hesap izlenemiyor, erişim izni yok: ' . $r['hata'], $otErisim);
+                }
+                continue;
+            }
             $hSay++;
             $st  = (int)($r['data']['account_status'] ?? 0);
             $dr  = (int)($r['data']['disable_reason'] ?? 0);
