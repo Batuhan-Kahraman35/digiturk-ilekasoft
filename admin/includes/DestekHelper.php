@@ -310,16 +310,29 @@ class DestekHelper
         ]);
     }
 
-    /** Yeni ticket oluştur (opsiyonel dosya ekleri). */
+    /**
+     * Yeni ticket oluştur (opsiyonel dosya ekleri).
+     *
+     * Destek API ticket'ı kaydettikten sonra, yanıt dönmeden bildirimleri (mail, WhatsApp) gönderir.
+     * Bildirim kanalı takılırsa istek zaman aşımına düşer: ticket açılmıştır ama numarası alınamaz.
+     * Yanıt hiç gelmediyse (HTTP kodu 0) aynı çağrı bir kez tekrarlanır; destek tarafı aynı kaynak +
+     * aynı başlığı mükerrer sayıp bildirim göndermeden mevcut ticket_id'yi döndürür.
+     */
     public static function olustur(string $konu, string $mesaj, int $kategoriId, int $oncelikId, array $files = []): array
     {
-        return self::apiCall('create_ticket', [
+        $payload = [
             'konu'        => $konu,
             'mesaj'       => $mesaj,
             'kategori_id' => $kategoriId,
             'oncelik_id'  => $oncelikId,
             'kullanici'   => self::kullaniciBilgisi(),
-        ], $files);
+        ];
+
+        $r = self::apiCall('create_ticket', $payload, $files);
+        if (!($r['success'] ?? false) && (int)(self::$sonDebug['http_code'] ?? -1) === 0) {
+            $r = self::apiCall('create_ticket', $payload, $files);
+        }
+        return $r;
     }
 
     /** Mevcut tickete yanıt (opsiyonel dosya ekleri). */
