@@ -811,7 +811,7 @@ function anaBayiSifreKontrol($db, string $secim): array
     } else {
         $idler   = array_values(array_unique(array_filter(array_map('intval', explode(',', $secim)))));
         $bayiler = $idler ? ($db->fetchAll("SELECT DigiturkAnaBayiler_Id AS id FROM DigiturkAnaBayiler
-            WHERE DigiturkAnaBayiler_Id IN (" . implode(',', array_fill(0, count($idler), '?')) . ")
+            WHERE DigiturkAnaBayiler_Id IN (" . implode(',', array_fill(0, count($idler), '?')) . ") AND Durum = 1
             ORDER BY DigiturkAnaBayiler_Id", $idler) ?: []) : [];
     }
     if (!$bayiler) return ['ozet' => 'Ana bayi şifre: kontrol edilecek ana bayi bulunamadı', 'basarili' => 0, 'hatali' => 0];
