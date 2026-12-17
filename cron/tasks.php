@@ -1959,7 +1959,7 @@ function gorevWhatsappRaporBildir(array $params, $db): array
         ", $prm);
 
         $satis   = $pivot("CAST(IrisRapor_TalepGirisTarihi AS DATE) BETWEEN ? AND ?");
-        $kurulum = $pivot("CAST(IrisRapor_MemoKapanisTarihi AS DATE) BETWEEN ? AND ? AND IrisRapor_SatisDurumu = 'Tamamlandı'");
+        $kurulum = $pivot("CAST(IrisRapor_MemoKapanisTarihi AS DATE) BETWEEN ? AND ? AND IrisRapor_BasvuruSurecDurumu = N'Tamamlandı'");
         $onay    = $pivot("CAST(IrisRapor_TalepGirisTarihi AS DATE) BETWEEN ? AND ? AND IrisRapor_TeyitDurum = 'ONAYLANDI'");
 
         // Veri yoksa gönderme (bos_gonder=1 ile boş rapor da gider)
@@ -2705,7 +2705,7 @@ function gorevReklamBorcBildir(array $params, $db): array
  * Verilen tarih penceresi için bayi/kampanya bazında hakediş hesaplar.
  * (hakedis-hesaplama.php 'hesapla' mantığından uyarlanmıştır)
  *
- *  - Uygun kayıt: GuncelOutletDurum + SatisDurumu filtresi
+ *  - Uygun kayıt: GuncelOutletDurum + BasvuruSurecDurumu filtresi ($satis parametresi)
  *  - Pencere: MemoKapanisTarihi ∈ [$bas .. $bitisHaric)  (üst sınır hariç)
  *  - Skala kademesi: bayinin BU PENCEREDEKİ toplam uygun adedine göre, bayinin skala setinden
  *    (HakedisSkalaKademeleri; atama yoksa varsayılan set)
@@ -2725,7 +2725,7 @@ function hakedisPencereHesapla(
     $qp = [$bas, $bitisHaric];
     $durumFilter = '';
     if ($outlet !== '') { $durumFilter .= " AND r.IrisRapor_GuncelOutletDurum = ?"; $qp[] = $outlet; }
-    if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_SatisDurumu = ?";       $qp[] = $satis; }
+    if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_BasvuruSurecDurumu = ?"; $qp[] = $satis; }
     $birimPh = implode(',', array_fill(0, count($birimAdlari), '?'));
     foreach ($birimAdlari as $ba) $qp[] = $ba;
 
@@ -2887,7 +2887,7 @@ function hakedisPencereHesapla(
  *  - Bakiye = (Gelir - Gider) + Aylık Hakediş Toplamı
  *
  * params: birim (KullaniciBirim_id), hedef (grup JID/telefon), geri_gun (vars.7),
- *         wa_kanal (vars.1), outlet (vars.AKTIF), satis (vars.Tamamlandı), dry (1=test)
+ *         wa_kanal (vars.1), outlet (vars.AKTIF), satis (süreç durumu, vars.Tamamlandı), dry (1=test)
  */
 function gorevHakedisGrubaBildir(array $params, $db): array
 {

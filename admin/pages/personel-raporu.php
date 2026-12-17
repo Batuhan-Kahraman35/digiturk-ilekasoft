@@ -4,7 +4,7 @@
  * DigiturkIrisRapor verisini talebi giren personel bazında ISP / NEO / UYDU olarak özetler.
  * Satış / Kurulum / Onay tanımları bayi-gunluk-rapor.php ile birebir aynıdır:
  *   Satış   : IrisRapor_TalepGirisTarihi aralıkta
- *   Kurulum : IrisRapor_MemoKapanisTarihi aralıkta ve IrisRapor_SatisDurumu = 'Tamamlandı'
+ *   Kurulum : IrisRapor_MemoKapanisTarihi aralıkta ve IrisRapor_BasvuruSurecDurumu = 'Tamamlandı'
  *   Onay    : IrisRapor_TalepGirisTarihi aralıkta ve IrisRapor_TeyitDurum = 'ONAYLANDI'
  */
 
@@ -127,7 +127,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'rapor
                     CASE WHEN r.IrisRapor_TalepGirisTarihi >= p.bas AND r.IrisRapor_TalepGirisTarihi < p.bit
                          THEN 1 ELSE 0 END AS satis,
                     CASE WHEN r.IrisRapor_MemoKapanisTarihi >= p.bas AND r.IrisRapor_MemoKapanisTarihi < p.bit
-                          AND r.IrisRapor_SatisDurumu = N'Tamamlandı'
+                          AND r.IrisRapor_BasvuruSurecDurumu = N'Tamamlandı'
                          THEN 1 ELSE 0 END AS kurulum,
                     CASE WHEN r.IrisRapor_TalepGirisTarihi >= p.bas AND r.IrisRapor_TalepGirisTarihi < p.bit
                           AND r.IrisRapor_TeyitDurum = 'ONAYLANDI'

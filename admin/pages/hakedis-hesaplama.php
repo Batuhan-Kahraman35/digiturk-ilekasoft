@@ -6,7 +6,7 @@
  * canlı hakediş hesabı. Yeni tablo tutulmaz, anlık hesaplanır.
  *
  * İş kuralları:
- *  - Uygun kayıt: IrisRapor_GuncelOutletDurum = 'AKTIF' AND IrisRapor_SatisDurumu = 'Tamamlandı' (filtreden değişebilir)
+ *  - Uygun kayıt: IrisRapor_GuncelOutletDurum = 'AKTIF' AND IrisRapor_BasvuruSurecDurumu = 'Tamamlandı' (filtreden değişebilir)
  *  - Dönem tarihi: IrisRapor_MemoKapanisTarihi
  *  - Kampanyalar HakedisKampanyaTanimlari tablosundan gelir (dinamik).
  *  - Kampanya eşleşmesi: IrisRapor_TalepTuru = _TalepTuru AND IrisRapor_MemoKodu = _MemoKodu
@@ -155,7 +155,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $list], JSON_UNESCAPED_UNICODE);
                 break;
 
-            // Outlet durumu + satış durumu distinct değerleri (filtre Select2)
+            // Outlet durumu + süreç durumu distinct değerleri (filtre Select2)
             case 'durumlar':
                 $outlet = $db->fetchAll("
                     SELECT DISTINCT IrisRapor_GuncelOutletDurum AS v
@@ -164,10 +164,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ORDER BY IrisRapor_GuncelOutletDurum
                 ");
                 $satis = $db->fetchAll("
-                    SELECT DISTINCT IrisRapor_SatisDurumu AS v
+                    SELECT DISTINCT IrisRapor_BasvuruSurecDurumu AS v
                     FROM dbo.DigiturkIrisRapor
-                    WHERE IrisRapor_SatisDurumu IS NOT NULL AND LTRIM(RTRIM(IrisRapor_SatisDurumu)) <> ''
-                    ORDER BY IrisRapor_SatisDurumu
+                    WHERE IrisRapor_BasvuruSurecDurumu IS NOT NULL AND LTRIM(RTRIM(IrisRapor_BasvuruSurecDurumu)) <> ''
+                    ORDER BY IrisRapor_BasvuruSurecDurumu
                 ");
                 echo json_encode(['success' => true, 'outlet' => $outlet, 'satis' => $satis], JSON_UNESCAPED_UNICODE);
                 break;
@@ -499,7 +499,7 @@ $KAMPANYALAR = $db->fetchAll("
                                     <select class="form-select" name="outlet" id="h_outlet"><option value="">Tümü</option></select>
                                 </div>
                                 <div class="col-md-2">
-                                    <label class="form-label">Satış Durumu</label>
+                                    <label class="form-label">Süreç Durumu</label>
                                     <select class="form-select" name="satis" id="h_satis"><option value="">Tümü</option></select>
                                 </div>
                                 <div class="col-md-2">
@@ -979,7 +979,7 @@ $KAMPANYALAR = $db->fetchAll("
         }, 'json');
     }
 
-    // Outlet + satış durumu dropdown'ları — sayfa açılışında AKTIF / Tamamlandı seçili gelir
+    // Outlet + süreç durumu dropdown'ları — sayfa açılışında AKTIF / Tamamlandı seçili gelir
     function loadDurumlar() {
         $.post('', { action: 'durumlar' }, function (r) {
             if (!r.success) return;

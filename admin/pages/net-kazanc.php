@@ -174,7 +174,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // 1) Hakediş — hakedis-hesaplama.php ile aynı çekirdek
                 $in = $_POST;
                 unset($in['altbayi']);   // net kazanç birim bazlıdır
-                // Hakediş her zaman hakedis-hesaplama varsayılanıyla: yalnız AKTIF outlet + Tamamlandı satış
+                // Hakediş her zaman hakedis-hesaplama varsayılanıyla: yalnız AKTIF outlet + Tamamlandı süreç durumu
                 $in['outlet'] = 'AKTIF';
                 $in['satis']  = 'Tamamlandı';
                 $hk = hakedisHesapla($in, $db, $birimKisitli, $izinliBirimIdleri);
@@ -574,7 +574,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 <div class="alert alert-info small mt-3">
                     <b>Hesaplama:</b> Net Kazanç = Hakediş − (Personel Maaşları + Reklam Gideri).
-                    <b>Hakediş</b> Hakediş Hesaplama sayfasıyla aynı kurallarla, Outlet Durumu <b>AKTIF</b> ve Satış Durumu <b>Tamamlandı</b> kayıtlardan hesaplanır.
+                    <b>Hakediş</b> Hakediş Hesaplama sayfasıyla aynı kurallarla, Outlet Durumu <b>AKTIF</b> ve Süreç Durumu <b>Tamamlandı</b> kayıtlardan hesaplanır.
                     <b>Maaş</b> = birimdeki aktif personelin aylık maaş tutarı × seçilen ay sayısı (maaşı girilmemiş personel 0 sayılır).
                     <b>Reklam</b> = her dönemin tarih aralığındaki Meta harcaması (KDV hariç; Meta API vergi oranı/tutarı vermez). Hesabın birimi bugün geçerli birim yetkisinden bulunur.
                     Birim seçilirse yalnız o birim hesaplanır, alt birimler dahil edilmez.

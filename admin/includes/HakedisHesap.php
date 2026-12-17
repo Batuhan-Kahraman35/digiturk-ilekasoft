@@ -242,7 +242,7 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
         if ($altbayiId) $qp[] = $altbayiId;
         $durumFilter = '';
         if ($outlet !== '') { $durumFilter .= " AND r.IrisRapor_GuncelOutletDurum = ?"; $qp[] = $outlet; }
-        if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_SatisDurumu = ?";       $qp[] = $satis; }
+        if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_BasvuruSurecDurumu = ?"; $qp[] = $satis; }
 
         // Personel: bayiToplam + kampanyaAdet'e uygulanır (grupToplam'a değil → kademe değişmez).
         // CTE sırası bayiToplam → kampanyaAdet olduğu için parametreler iki kez, bu sırayla eklenir.
@@ -619,7 +619,7 @@ function hakedisIrisKayitlari(array $in, $db, bool $birimKisitli, array $izinliB
         if ($altbayiId) $qp[] = $altbayiId;
         $durumFilter = '';
         if ($outlet !== '') { $durumFilter .= " AND r.IrisRapor_GuncelOutletDurum = ?"; $qp[] = $outlet; }
-        if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_SatisDurumu = ?";       $qp[] = $satis; }
+        if ($satis  !== '') { $durumFilter .= " AND r.IrisRapor_BasvuruSurecDurumu = ?"; $qp[] = $satis; }
         if ($personeller) {
             $durumFilter .= " AND r.IrisRapor_TalebiGirenPersonel IN (" . implode(',', array_fill(0, count($personeller), '?')) . ")";
             foreach ($personeller as $pp) $qp[] = $pp;

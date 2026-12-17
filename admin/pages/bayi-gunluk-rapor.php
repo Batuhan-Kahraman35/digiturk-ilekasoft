@@ -72,7 +72,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'filtr
                        IrisRapor_MemoKayitTipi
                 FROM dbo.DigiturkIrisRapor
                 WHERE CAST(IrisRapor_MemoKapanisTarihi AS DATE) = ?
-                  AND IrisRapor_SatisDurumu = 'Tamamlandı'
+                  AND IrisRapor_BasvuruSurecDurumu = N'Tamamlandı'
             ) src
             PIVOT (
                 COUNT(IrisRapor_MemoKayitTipi)
@@ -157,7 +157,7 @@ function pivotSorgu(object $db, string $tarihKolonu, string $tarih, string $ekKo
 }
 
 $satirSatis   = pivotSorgu($db, 'IrisRapor_TalepGirisTarihi',  $dun);
-$satirKurulum = pivotSorgu($db, 'IrisRapor_MemoKapanisTarihi', $dun, "AND IrisRapor_SatisDurumu = 'Tamamlandı'");
+$satirKurulum = pivotSorgu($db, 'IrisRapor_MemoKapanisTarihi', $dun, "AND IrisRapor_BasvuruSurecDurumu = N'Tamamlandı'");
 $satirOnay    = pivotSorgu($db, 'IrisRapor_TalepGirisTarihi',  $dun, "AND IrisRapor_TeyitDurum = 'ONAYLANDI'");
 $satirVoip    = voipSorgu($db, $dun);
 $toplamVoip   = array_sum(array_column($satirVoip, 'ucret'));
