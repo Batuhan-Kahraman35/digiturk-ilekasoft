@@ -464,6 +464,152 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
                 break;
 
+            // Klonla: kaynak ayın ücretlerini seçili alt bayiler için hedef aylara kopyalar.
+            // Hedefte aynı hücre varsa üzerine yazılır; kaynakta boş olan hücreye dokunulmaz.
+            // Yalnız hedef ayın skala setinde bulunan kademeler kopyalanır (set farklıysa ay atlanır).
+            case 'klonla':
+                if (!$permissions['can_add'] && !$permissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Kayıt yetkiniz yok!']);
+                    break;
+                }
+
+                $kYil   = (int)($_POST['kaynak_yil'] ?? 0);
+                $kAy    = (int)($_POST['kaynak_ay'] ?? 0);
+                $hYil   = (int)($_POST['hedef_yil'] ?? 0);
+                $hAylar = $_POST['hedef_aylar'] ?? [];
+                $tumu   = ($_POST['tumu'] ?? '0') === '1';
+                $abGelen = $_POST['altbayiler'] ?? [];
+
+                if (!is_array($hAylar))  $hAylar  = [$hAylar];
+                if (!is_array($abGelen)) $abGelen = [$abGelen];
+                $hAylar = array_values(array_unique(array_filter(array_map('intval', $hAylar), fn($a) => $a >= 1 && $a <= 12)));
+                sort($hAylar);
+                // Kaynak dönem hedefler arasındaysa çıkarılır
+                if ($hYil === $kYil) $hAylar = array_values(array_filter($hAylar, fn($a) => $a !== $kAy));
+
+                if ($kYil < 2000 || $kYil > 2100 || $kAy < 1 || $kAy > 12 || $hYil < 2000 || $hYil > 2100) {
+                    echo json_encode(['success' => false, 'message' => 'Geçersiz dönem']);
+                    break;
+                }
+                if (empty($hAylar)) {
+                    echo json_encode(['success' => false, 'message' => 'Kaynak dönemden farklı en az bir hedef ay seçilmelidir']);
+                    break;
+                }
+
+                // Alt bayiler: "tümü" → kaynak ayda tanımı olanlar; erişim dışındakiler elenir
+                if ($tumu) {
+                    $abIdler = array_map(fn($r) => (int)$r['id'], $db->fetchAll("
+                        SELECT DISTINCT DigiturkHakedisTanimlari_AltBayi_id AS id
+                        FROM DigiturkHakedisTanimlari
+                        WHERE DigiturkHakedisTanimlari_DonemYil = ? AND DigiturkHakedisTanimlari_DonemAy = ?
+                    ", [$kYil, $kAy]));
+                    $abIdler = array_values(array_filter($abIdler, $altBayiErisim));
+                } else {
+                    $abIdler = array_values(array_unique(array_filter(array_map('intval', $abGelen))));
+                    foreach ($abIdler as $abId) {
+                        if (!$altBayiErisim($abId)) {
+                            echo json_encode(['success' => false, 'message' => 'Seçili alt bayilerden biri için yetkiniz yok']);
+                            break 2;
+                        }
+                    }
+                }
+                if (empty($abIdler)) {
+                    echo json_encode(['success' => false, 'message' => $tumu ? 'Kaynak ayda tanımı olan alt bayi yok' : 'En az bir alt bayi seçilmelidir']);
+                    break;
+                }
+
+                $now = date('Y-m-d H:i:s');
+                $uid = $user['kullanici_id'];
+                $eklendi = $guncellendi = $kaynakBos = 0;
+                $setFarkli = [];   // "Bayi: Ay" listesi
+
+                $abAdlari = [];
+                foreach ($db->fetchAll("SELECT DigiturkAltBayiler_Id AS id, DigiturkAltBayiler_Ad AS ad FROM DigiturkAltBayiler") as $r) {
+                    $abAdlari[(int)$r['id']] = $r['ad'];
+                }
+
+                $conn = $db->getConnection();
+                sqlsrv_begin_transaction($conn);
+                try {
+                    foreach ($abIdler as $abId) {
+                        $kaynak = $db->fetchAll("
+                            SELECT DigiturkHakedisTanimlari_KampanyaTanim_id AS k,
+                                   DigiturkHakedisTanimlari_AdetSkalasiKodu AS s,
+                                   DigiturkHakedisTanimlari_Tutar AS t
+                            FROM DigiturkHakedisTanimlari
+                            WHERE DigiturkHakedisTanimlari_AltBayi_id = ?
+                              AND DigiturkHakedisTanimlari_DonemYil = ?
+                              AND DigiturkHakedisTanimlari_DonemAy = ?
+                        ", [$abId, $kYil, $kAy]);
+                        if (!$kaynak) { $kaynakBos++; continue; }
+
+                        foreach ($hAylar as $ay) {
+                            $hSetId = hakedisBayiSkalaSetId($db, $abId, $hYil, $ay);
+                            $hKademeler = $hSetId ? array_column(hakedisSetKademeleri($db, $hSetId), 'id') : [];
+                            $kopyalanacak = array_filter($kaynak, fn($r) => in_array((int)$r['s'], $hKademeler, true));
+                            if (!$kopyalanacak) {
+                                $setFarkli[] = ($abAdlari[$abId] ?? "#$abId") . ': ' . $AYLAR[$ay];
+                                continue;
+                            }
+
+                            [$baslangic, $bitis] = donemTarihleri($hYil, $ay);
+                            foreach ($kopyalanacak as $r) {
+                                $mevcut = $db->fetchOne("
+                                    SELECT DigiturkHakedisTanimlari_id
+                                    FROM DigiturkHakedisTanimlari
+                                    WHERE DigiturkHakedisTanimlari_AltBayi_id = ?
+                                      AND DigiturkHakedisTanimlari_DonemYil = ?
+                                      AND DigiturkHakedisTanimlari_DonemAy = ?
+                                      AND DigiturkHakedisTanimlari_KampanyaTanim_id = ?
+                                      AND DigiturkHakedisTanimlari_AdetSkalasiKodu = ?
+                                ", [$abId, $hYil, $ay, $r['k'], $r['s']]);
+
+                                if ($mevcut) {
+                                    $db->update('DigiturkHakedisTanimlari', [
+                                        'DigiturkHakedisTanimlari_Tutar'           => $r['t'],
+                                        'DigiturkHakedisTanimlari_BaslangicTarihi' => $baslangic,
+                                        'DigiturkHakedisTanimlari_BitisTarihi'     => $bitis,
+                                        'GuncelleyenKullanici'                     => $uid,
+                                        'GuncellemeTarihi'                         => $now,
+                                    ], ['DigiturkHakedisTanimlari_id' => $mevcut['DigiturkHakedisTanimlari_id']]);
+                                    $guncellendi++;
+                                } else {
+                                    $db->insert('DigiturkHakedisTanimlari', [
+                                        'DigiturkHakedisTanimlari_AltBayi_id'       => $abId,
+                                        'DigiturkHakedisTanimlari_DonemYil'         => $hYil,
+                                        'DigiturkHakedisTanimlari_DonemAy'          => $ay,
+                                        'DigiturkHakedisTanimlari_BaslangicTarihi'  => $baslangic,
+                                        'DigiturkHakedisTanimlari_BitisTarihi'      => $bitis,
+                                        'DigiturkHakedisTanimlari_KampanyaTanim_id' => $r['k'],
+                                        'DigiturkHakedisTanimlari_AdetSkalasiKodu'  => $r['s'],
+                                        'DigiturkHakedisTanimlari_Tutar'            => $r['t'],
+                                        'OlusturanKullanici'                        => $uid,
+                                        'OlusturmaTarihi'                           => $now,
+                                        'GuncelleyenKullanici'                      => $uid,
+                                        'GuncellemeTarihi'                          => $now,
+                                        'Durum'                                     => 1,
+                                    ]);
+                                    $eklendi++;
+                                }
+                            }
+                        }
+                    }
+                    sqlsrv_commit($conn);
+                } catch (Throwable $e) {
+                    sqlsrv_rollback($conn);
+                    echo json_encode(['success' => false, 'message' => 'Kopyalama geri alındı: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+                    break;
+                }
+
+                $mesaj = "Eklenen: $eklendi, Güncellenen: $guncellendi";
+                if ($kaynakBos) $mesaj .= " · Kaynak ayda tanımı olmayan $kaynakBos alt bayi atlandı";
+                echo json_encode([
+                    'success'   => true,
+                    'message'   => $mesaj,
+                    'setFarkli' => $setFarkli,
+                ], JSON_UNESCAPED_UNICODE);
+                break;
+
             // Tek kayıt tutar güncelleme
             case 'tutar_guncelle':
                 if (!$permissions['can_edit']) {
@@ -1263,8 +1409,11 @@ $yillar = range($buYil + 1, $buYil - 3);
                             <button type="button" class="btn btn-sm btn-outline-primary me-1" id="btnGrupModal">
                                 <i class="bi bi-diagram-3"></i> Alt Bayi Eşleştirme
                             </button>
-                            <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#excelModal">
+                            <button type="button" class="btn btn-sm btn-outline-success me-1" data-bs-toggle="modal" data-bs-target="#excelModal">
                                 <i class="bi bi-file-earmark-excel"></i> Excel ile Yükle
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-warning" id="btnKlonModal">
+                                <i class="bi bi-copy"></i> Klonla
                             </button>
                         </div>
                     </div>
@@ -1468,6 +1617,56 @@ $yillar = range($buYil + 1, $buYil - 3);
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> İptal</button>
                 <button type="button" class="btn btn-success" id="btnExcelYukle"><i class="bi bi-arrow-down-square"></i> Matrise Aktar</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Klonla Modal -->
+<div class="modal fade" id="klonModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-copy text-warning"></i> Ücretleri Klonla</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-info py-2 px-3 small mb-3">
+                    <i class="bi bi-info-circle"></i>
+                    Kaynak ayın ücretleri seçili alt bayiler için hedef aylara kopyalanır.
+                    Hedefte aynı kampanya/kademe için girilmiş ücret varsa <strong>üzerine yazılır</strong>;
+                    kaynakta boş olan hücrelere dokunulmaz. Hedef ayda bayinin skala seti farklıysa o ay atlanır.
+                </div>
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label">Kaynak Yıl <span class="text-danger">*</span></label>
+                        <select class="form-select" id="k_kaynak_yil"></select>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">Kaynak Ay <span class="text-danger">*</span></label>
+                        <select class="form-select" id="k_kaynak_ay"></select>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">Hedef Yıl <span class="text-danger">*</span></label>
+                        <select class="form-select" id="k_hedef_yil"></select>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">Hedef Aylar <span class="text-danger">*</span> <small class="text-muted">(çoklu)</small></label>
+                        <select class="form-select" id="k_hedef_aylar" multiple></select>
+                    </div>
+                    <div class="col-12">
+                        <div class="form-check form-switch mb-2">
+                            <input class="form-check-input" type="checkbox" role="switch" id="k_tumu" name="tumu" value="1">
+                            <label class="form-check-label" for="k_tumu">Kaynak ayda tanımı olan tüm alt bayiler</label>
+                        </div>
+                        <label class="form-label">Alt Bayiler <span class="text-danger">*</span> <small class="text-muted">(çoklu)</small></label>
+                        <select class="form-select" id="k_altbayiler" multiple></select>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> İptal</button>
+                <button type="button" class="btn btn-warning" id="btnKlonla"><i class="bi bi-copy"></i> Klonla</button>
             </div>
         </div>
     </div>
@@ -1827,7 +2026,84 @@ $yillar = range($buYil + 1, $buYil - 3);
         $('#btnOrnekExcel').on('click', ornekExcelIndir);
         $('#btnExcelYukle').on('click', excelYukle);
         $('#excelModal').on('show.bs.modal', excelHedefGuncelle);
+
+        $('#btnKlonModal').on('click', klonModalAc);
+        $('#btnKlonla').on('click', klonla);
+        $('#k_tumu').on('change', function () { $('#k_altbayiler').prop('disabled', this.checked); });
     });
+
+    // ── Klonla ────────────────────────────────────────────────────
+    // Kaynak = matristeki yıl + ilk seçili ay, alt bayi = matristeki bayi (değiştirilebilir)
+    function klonModalAc() {
+        const buYil = new Date().getFullYear();
+        const mYil  = $('#m_yil').val() || String(buYil);
+        const mAy   = (($('#m_ay').val() || []).map(Number).sort((a, b) => a - b)[0]) || (new Date().getMonth() + 1);
+        const parent = $('#klonModal');
+
+        let yilOpts = '';
+        for (let y = buYil + 1; y >= buYil - 3; y--) yilOpts += `<option value="${y}">${y}</option>`;
+        let ayOpts = '';
+        for (const no in AYLAR) ayOpts += `<option value="${no}">${AYLAR[no]}</option>`;
+        const abOpts = ALT_BAYILER.map(b => `<option value="${b.DigiturkAltBayiler_Id}">${escapeHtml(b.Etiket)}</option>`).join('');
+
+        rebuildSelect2($('#k_kaynak_yil'), yilOpts, { theme: 'bootstrap-5', width: '100%', dropdownParent: parent }).val(mYil).trigger('change');
+        rebuildSelect2($('#k_kaynak_ay'), ayOpts, { theme: 'bootstrap-5', width: '100%', dropdownParent: parent }).val(String(mAy)).trigger('change');
+        rebuildSelect2($('#k_hedef_yil'), yilOpts, { theme: 'bootstrap-5', width: '100%', dropdownParent: parent }).val(mYil).trigger('change');
+        rebuildSelect2($('#k_hedef_aylar'), ayOpts, { theme: 'bootstrap-5', width: '100%', dropdownParent: parent, placeholder: 'Ay seçiniz...', closeOnSelect: false });
+        rebuildSelect2($('#k_altbayiler'), abOpts, { theme: 'bootstrap-5', width: '100%', dropdownParent: parent, placeholder: 'Alt bayi seçiniz...', closeOnSelect: false });
+
+        const mAb = $('#m_altbayi').val();
+        $('#k_altbayiler').val(mAb ? [mAb] : []).trigger('change');
+        $('#k_tumu').prop('checked', false).trigger('change');
+
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('klonModal')).show();
+    }
+
+    function klonla() {
+        const veri = {
+            action:      'klonla',
+            kaynak_yil:  $('#k_kaynak_yil').val(),
+            kaynak_ay:   $('#k_kaynak_ay').val(),
+            hedef_yil:   $('#k_hedef_yil').val(),
+            hedef_aylar: $('#k_hedef_aylar').val() || [],
+            tumu:        $('#k_tumu').is(':checked') ? '1' : '0',
+            altbayiler:  $('#k_altbayiler').val() || []
+        };
+        if (!veri.kaynak_yil || !veri.kaynak_ay || !veri.hedef_yil || veri.hedef_aylar.length === 0) {
+            showToast('Kaynak dönem ve en az bir hedef ay seçiniz', 'warning'); return;
+        }
+        if (veri.tumu !== '1' && veri.altbayiler.length === 0) {
+            showToast('En az bir alt bayi seçiniz veya "tüm alt bayiler"i açınız', 'warning'); return;
+        }
+
+        const kaynak  = `${AYLAR[veri.kaynak_ay]} ${veri.kaynak_yil}`;
+        const hedef   = veri.hedef_aylar.map(Number).sort((a, b) => a - b).map(a => AYLAR[a]).join(', ') + ' ' + veri.hedef_yil;
+        const bayiTxt = veri.tumu === '1' ? 'kaynak ayda tanımı olan tüm alt bayiler' : `${veri.altbayiler.length} alt bayi`;
+
+        confirmAction('Ücretler kopyalansın mı?',
+            `${kaynak} ücretleri → ${hedef} (${bayiTxt}). Hedefteki aynı hücrelerin üzerine yazılır.`,
+            function () {
+                const $btn = $('#btnKlonla').prop('disabled', true);
+                $.ajax({
+                    url: '', method: 'POST', data: veri, dataType: 'json',
+                    success: function (r) {
+                        if (!r.success) { showError('Hata!', r.message); return; }
+                        bootstrap.Modal.getInstance(document.getElementById('klonModal')).hide();
+                        if (r.setFarkli && r.setFarkli.length) {
+                            Swal.fire({ title: 'Kısmen kopyalandı', icon: 'warning',
+                                text: r.message + ' · Skala seti farklı olduğu için atlanan: ' + r.setFarkli.join(', ') });
+                        } else {
+                            showToast(r.message, 'success');
+                        }
+                        loadStats();
+                        loadList();
+                        matrisGetir();
+                    },
+                    error: function () { showError('Bağlantı Hatası!', 'Sunucuya ulaşılamıyor.'); },
+                    complete: function () { $btn.prop('disabled', false); }
+                });
+            });
+    }
 
     function excelHedefGuncelle() {
         const abVal = $('#m_altbayi').val();

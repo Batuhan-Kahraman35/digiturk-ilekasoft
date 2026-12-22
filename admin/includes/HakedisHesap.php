@@ -210,7 +210,7 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
             $adRows = $db->fetchAll("SELECT KullaniciBirim_Adi FROM dbo.KullaniciBirim WHERE KullaniciBirim_id IN ($ph)", $efektifIdler);
             $birimAdlari = array_values(array_filter(array_map(fn($r) => $r['KullaniciBirim_Adi'], $adRows)));
             $birimFilter = $birimAdlari
-                ? " WHERE ka.Birim IN (" . implode(',', array_fill(0, count($birimAdlari), '?')) . ")"
+                ? " WHERE bt.Birim IN (" . implode(',', array_fill(0, count($birimAdlari), '?')) . ")"
                 : ' WHERE 1 = 0';
         }
     }
@@ -311,8 +311,12 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
             bayiToplam AS (
                 -- Bayinin KENDİ adedi (ekranda görünen); aynı adlı iki bayi ayrı sayılır
                 -- MusteriToplam: aynı müşteri no bir kez sayılır (net-kazanc Müşteri Adet)
+                -- Birim/AnaBayi/AltBayiId alt bayi anahtarına bağlı; kampanyası tanımsız
+                -- kayıtları olan bayi de listede kalsın diye ana sorgu buradan başlar.
                 SELECT Altbayi, AltBayiKey, GrupKey, MAX(GrupId) AS GrupId, COUNT(*) AS Toplam,
-                       COUNT(DISTINCT MusteriNo) AS MusteriToplam
+                       COUNT(DISTINCT MusteriNo) AS MusteriToplam,
+                       MAX(AnaBayi) AS AnaBayi, MAX(Birim) AS Birim,
+                       MAX(BirimId) AS BirimId, MAX(AltBayiId) AS AltBayiId
                 FROM uygun
                 $personelBt
                 GROUP BY Altbayi, AltBayiKey, GrupKey
@@ -364,7 +368,7 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
                 GROUP BY u.Altbayi, u.AltBayiKey, u.AnaBayi, u.Birim, t.HakedisKampanyaTanimlari_KampanyaAdi
             )
             SELECT
-                ka.Birim, ka.BirimId, ka.Altbayi, ka.AnaBayi, ka.AltBayiId, ka.AltBayiKey,
+                bt.Birim, bt.BirimId, bt.Altbayi, bt.AnaBayi, bt.AltBayiId, bt.AltBayiKey,
                 ka.KampanyaAdi, ka.TanimId, ka.Adet,
                 bt.Toplam, bt.MusteriToplam, gt.SkalaKodu, gt.SkalaAd, gt.GrupToplam, bt.GrupId,
                 (SELECT gg2.DigiturkAltBayiSkalaGruplari_Ad
@@ -376,18 +380,18 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
                    FROM dbo.DigiturkHakedisTanimlari h
                    JOIN dbo.HakedisKampanyaTanimlari kt2
                      ON kt2.HakedisKampanyaTanimlari_id = h.DigiturkHakedisTanimlari_KampanyaTanim_id
-                   WHERE h.DigiturkHakedisTanimlari_AltBayi_id     = ka.AltBayiId
+                   WHERE h.DigiturkHakedisTanimlari_AltBayi_id     = bt.AltBayiId
                      AND h.DigiturkHakedisTanimlari_DonemAy         = $ay
                      AND h.DigiturkHakedisTanimlari_DonemYil        = $yil
                      AND kt2.HakedisKampanyaTanimlari_KampanyaAdi   = ka.KampanyaAdi
                      AND kt2.Durum = 1
                      AND h.DigiturkHakedisTanimlari_AdetSkalasiKodu = gt.SkalaKodu
                      AND h.Durum = 1) AS BirimTutar
-            FROM kampanyaAdet ka
-            JOIN bayiToplam bt ON bt.Altbayi = ka.Altbayi AND bt.AltBayiKey = ka.AltBayiKey
+            FROM bayiToplam bt
             JOIN grupToplam gt ON gt.GrupKey = bt.GrupKey
+            LEFT JOIN kampanyaAdet ka ON ka.Altbayi = bt.Altbayi AND ka.AltBayiKey = bt.AltBayiKey
             $birimFilter
-            ORDER BY ka.Birim, ka.AnaBayi, ka.Altbayi, ka.KampanyaAdi
+            ORDER BY bt.Birim, bt.AnaBayi, bt.Altbayi, ka.KampanyaAdi
         ";
         foreach ($birimAdlari as $ba) { $qp[] = $ba; }
         $rows = $db->fetchAll($sql, $qp);
@@ -419,9 +423,15 @@ function hakedisHesapla(array $in, $db, bool $birimKisitli, array $izinliBirimId
                     'kampanyalar' => [],   // ad => {adet, birimTutar, hakedis, eksik}
                     'hakedis'     => 0.0,
                     'eksik'       => false,
+                    // HakedisKampanyaTanimlari'nda karşılığı olmayan (hesaba girmeyen) kayıt adedi
+                    'tanimsizAdet' => (int)$p['Toplam'],
                 ];
             }
+            // LEFT JOIN: bayinin hiç tanımlı kampanyası yoksa satır yalnız toplamı taşır
+            if ($p['KampanyaAdi'] === null) continue;
+
             $adet       = (int)$p['Adet'];
+            $grouped[$key]['tanimsizAdet'] = max(0, $grouped[$key]['tanimsizAdet'] - $adet);
             $birimTutar = $p['BirimTutar'] !== null ? (float)$p['BirimTutar'] : null;
             $hk         = ($birimTutar !== null) ? $adet * $birimTutar : 0.0;
 

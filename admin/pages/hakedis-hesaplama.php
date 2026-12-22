@@ -1093,7 +1093,8 @@ $KAMPANYALAR = $db->fetchAll("
                     ? ` <span class="grup-badge" title="Skala kademesi '${escapeHtml(row.grupAd)}' grubunun toplam ${row.grupToplam} adedinden hesaplandı"><i class="bi bi-diagram-3"></i> ${escapeHtml(row.grupAd)} · ${row.grupToplam}</span>`
                     : '');
             const bayiCell = escapeHtml(row.bayiEtiket || row.bayi) +
-                (!row.eslesti ? ' <span class="eksik-badge" title="DigiturkAltBayiler ile eşleşmedi"><i class="bi bi-exclamation-circle"></i> eşleşmedi</span>' : '');
+                (!row.eslesti ? ' <span class="eksik-badge" title="DigiturkAltBayiler ile eşleşmedi"><i class="bi bi-exclamation-circle"></i> eşleşmedi</span>' : '') +
+                (row.tanimsizAdet > 0 ? ` <span class="eksik-badge" title="Talep türü / memo kodu Hakediş Kampanya Tanımlama'da yok; bu kayıtlar hakedişe girmedi"><i class="bi bi-exclamation-triangle"></i> ${row.tanimsizAdet} kayıt kampanya tanımsız</span>` : '');
             const donemSort = row.donemYil * 100 + row.donemAy;
 
             // Her kampanya için adet ve tutar (ara toplam) hücreleri — sütun sırası KAMPANYALAR ile aynı
@@ -1172,7 +1173,7 @@ $KAMPANYALAR = $db->fetchAll("
         const bayiSet = new Set();
         rows.forEach(r => {
             hakedis += parseFloat(r.hakedis || 0);
-            if (r.eksik) eksik++;
+            if (r.eksik || r.tanimsizAdet > 0) eksik++;
             bayiSet.add((r.id || 0) + "|" + r.bayi);
             Object.values(r.kampanyalar).forEach(c => { adet += c.adet; });
         });
